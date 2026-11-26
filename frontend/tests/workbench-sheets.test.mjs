@@ -50,10 +50,16 @@ test("managed merged groups cannot rename their permission departments but custo
 
 test("historical preferences cannot hide or push the expected payment account to the far right", () => {
   assert.equal(typeof helpers.workbenchGridColumnOrder, "function");
-  assert.deepEqual(helpers.workbenchGridColumnOrder(["dingding_id", "source_sheet", "summary", "amount", "expected_payment_account"]), ["dingding_id", "expected_payment_account", "summary", "amount"]);
+  assert.deepEqual(helpers.workbenchGridColumnOrder(["dingding_id", "source_sheet", "summary", "amount", "expected_payment_account"]), ["dingding_id", "business_unit", "expected_payment_account", "summary", "amount"]);
   assert.equal(helpers.workbenchGridColumnOrder(["summary", "amount", "currency", "applicant", "payment_account", "expected_payment_account"]).indexOf("expected_payment_account"), 0);
   assert.equal(helpers.workbenchGridColumnVisible("expected_payment_account", new Set(["expected_payment_account"])), true);
   assert.equal(helpers.workbenchGridColumnVisible("source_sheet", new Set()), false);
+});
+
+test("business unit defaults next to the request number and its saved position and visibility are respected", () => {
+  assert.deepEqual(helpers.workbenchGridColumnOrder(["dingding_id", "business_unit", "source_sheet", "summary"]), ["dingding_id", "business_unit", "expected_payment_account", "summary"]);
+  assert.deepEqual(helpers.workbenchGridColumnOrder(["dingding_id", "expected_payment_account", "summary", "business_unit"]), ["dingding_id", "expected_payment_account", "summary", "business_unit"]);
+  assert.equal(helpers.workbenchGridColumnVisible("business_unit", new Set(["business_unit"])), false);
 });
 
 test("moving to another display group sharing a raw department persists the canonical destination", () => {
@@ -62,13 +68,13 @@ test("moving to another display group sharing a raw department persists the cano
 
 const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const ast = ts.createSourceFile("App.tsx", appSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const functions = ["getSheetTabs", "normalizeSheetName", "rowMatchesFilters", "requestAmountCny", "requestFxRate", "currencyCode", "roundMoney", "optionalNumber", "withoutDerivedPaymentFields", "stripGridRow", "defaultGridPreference"];
-const variables = ["ALL_SHEET", "GENERAL_MANAGER_EMPTY_FILTER", "gridColumns", "defaultVisibleGridColumnKeys", "calculatedRequestFields"];
+const functions = ["getSheetTabs", "normalizeSheetName", "rowMatchesFilters", "requestAmountCny", "requestFxRate", "currencyCode", "roundMoney", "optionalNumber", "withoutDerivedPaymentFields", "stripGridRow", "defaultGridPreference", "withPaymentAmountChange", "canEditRequestField", "isPrivilegedRole"];
+const variables = ["ALL_SHEET", "GENERAL_MANAGER_EMPTY_FILTER", "gridColumns", "defaultVisibleGridColumnKeys", "calculatedRequestFields", "moneyFields"];
 const extracted = ast.statements.filter((node) => (ts.isFunctionDeclaration(node) && functions.includes(node.name?.text))
   || (ts.isVariableStatement(node) && node.declarationList.declarations.some((entry) => variables.includes(entry.name.getText(ast)))))
   .map((node) => node.getText(ast)).join("\n");
 const paymentSource = readFileSync(new URL("../src/paymentStatus.ts", import.meta.url), "utf8");
-const fixture = `${helperSource}\n${paymentSource}\n${extracted}\nexport { getSheetTabs, rowMatchesFilters, withoutDerivedPaymentFields, stripGridRow, defaultGridPreference };`;
+const fixture = `${helperSource}\n${paymentSource}\n${extracted}\nexport { getSheetTabs, rowMatchesFilters, withoutDerivedPaymentFields, stripGridRow, defaultGridPreference, withPaymentAmountChange, canEditRequestField };`;
 const workbench = await import(`data:text/javascript;base64,${Buffer.from(ts.transpileModule(fixture, {
   compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
 }).outputText).toString("base64")}`);
@@ -81,9 +87,17 @@ test("actual workbench tabs and filters group rows by the projected Sheet", () =
 });
 
 test("actual editor and new-row writes exclude projected fields and retain raw Sheet", () => {
-  const row = { source_sheet: "原始授权组", workbench_sheet: "显示组", summary: "保留" };
+  const row = { source_sheet: "原始授权组", workbench_sheet: "显示组", business_unit: "FC中心", summary: "保留" };
   assert.deepEqual(workbench.withoutDerivedPaymentFields(row), { source_sheet: "原始授权组", summary: "保留" });
   assert.deepEqual(workbench.stripGridRow(row), { source_sheet: "原始授权组", summary: "保留" });
+});
+
+test("changing an applicant clears the previous business unit and the projected field is read-only", () => {
+  const row = { applicant: "尹桂仪", business_unit: "HR中心", bu: "原BU" };
+  assert.deepEqual(workbench.withPaymentAmountChange(row, "applicant", "曹舒婷"), { ...row, applicant: "曹舒婷", business_unit: null });
+  assert.equal(workbench.canEditRequestField("admin", "business_unit"), false);
+  assert.equal(workbench.defaultGridPreference().hidden.includes("business_unit"), false);
+  assert.equal(workbench.defaultGridPreference().order[1], "business_unit");
 });
 
 test("the default grid hides company Sheet and retains expected payment account", () => {

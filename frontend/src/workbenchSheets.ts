@@ -30,9 +30,12 @@ export function moveToWorkbenchSheet<T extends Partial<PaymentRequest>>(row: T, 
 
 export function workbenchGridColumnOrder(order: readonly string[]): string[] {
   const expected = "expected_payment_account";
-  const result = Array.from(new Set(order.filter((key) => key !== "source_sheet" && key !== expected)));
-  const sourceIndex = order.indexOf("source_sheet");
-  const existingIndex = order.indexOf(expected);
+  const unit = "business_unit";
+  // Preserve the account's existing placement rule when upgrading older preferences.
+  const previousColumns = order.filter((key) => key !== unit);
+  const result = Array.from(new Set(previousColumns.filter((key) => key !== "source_sheet" && key !== expected)));
+  const sourceIndex = previousColumns.indexOf("source_sheet");
+  const existingIndex = previousColumns.indexOf(expected);
   const paymentIndex = result.indexOf("payment_account");
   const numberIndex = result.indexOf("dingding_id");
   const target = sourceIndex >= 0 && sourceIndex <= 3 ? sourceIndex
@@ -40,6 +43,12 @@ export function workbenchGridColumnOrder(order: readonly string[]): string[] {
       : paymentIndex >= 0 && paymentIndex <= 2 ? paymentIndex + 1
         : numberIndex >= 0 && numberIndex <= 2 ? numberIndex + 1 : 0;
   result.splice(Math.min(target, result.length), 0, expected);
+
+  const unitIndex = order.indexOf(unit);
+  if (unitIndex === 0) return [unit, ...result];
+  const previousKey = unitIndex > 0 ? order[unitIndex - 1] : "dingding_id";
+  const anchor = result.indexOf(previousKey === "source_sheet" ? expected : previousKey);
+  result.splice(anchor < 0 ? result.length : anchor + 1, 0, unit);
   return result;
 }
 

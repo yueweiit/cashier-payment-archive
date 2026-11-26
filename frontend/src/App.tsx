@@ -76,6 +76,7 @@ import { currentLanguage, LanguageProvider, useLanguage } from "./i18n";
 import { buildDirtyGridPayload, sameSheetOrder } from "./gridSave";
 import { canDirectlyEditGridField, isErpLockedRequestField, normalizeCellValue, parseClipboardTable } from "./gridClipboard";
 import { AppNavigation, type AppTab } from "./AppNavigation";
+import { CostCenterPage } from "./CostCenterPage";
 import { MexicoTrackingPage } from "./MexicoTrackingPage";
 import { defaultDailyPayablesExportRange, shanghaiIsoDate, validateDailyPayablesExportRange } from "./dailyPayablesExport";
 import { matchesPaymentStatusFilter, paymentStatusCounts, requestCanAddPayment, requestIsCompleted, requestIsPaymentRefused, requestOutstandingAmount, requestPaymentStatus } from "./paymentStatus";
@@ -130,6 +131,7 @@ const generalManagerControlledFields = new Set<keyof PaymentRequest>([
   "general_manager_opinion",
 ]);
 const calculatedRequestFields = new Set<keyof PaymentRequest>([
+  "business_unit",
   "paid_amount",
   "pending_amount",
   "finance_review",
@@ -206,6 +208,7 @@ type GridColumn = {
 
 const gridColumns: GridColumn[] = [
   { key: "dingding_id", labelZh: "钉钉申请单号", labelEs: "Número de solicitud en DingTalk", width: 220 },
+  { key: "business_unit", labelZh: "业务单元", labelEs: "Unidad de negocio del solicitante", width: 190 },
   { key: "source_sheet", labelZh: "应付款公司", labelEs: "Empresa a pagar", width: 220 },
   { key: "applicant", labelZh: "申请人", labelEs: "Solicitante", width: 210 },
   { key: "payment_account", labelZh: "账户性质", labelEs: "Tipo de cuenta", width: 150 },
@@ -238,6 +241,7 @@ const gridColumns: GridColumn[] = [
 
 const defaultVisibleGridColumnKeys = new Set<keyof PaymentRequest>([
   "dingding_id",
+  "business_unit",
   "payment_account",
   "expected_payment_account",
   "summary",
@@ -632,6 +636,7 @@ function Shell({
             setMessage={setMessage}
           />
         )}
+        {tab === "cost-centers" && <CostCenterPage />}
         {tab === "daily-payables" && <DailyPayablesView setMessage={setMessage} />}
         {tab === "mexico-tracking" && canMexico && <MexicoTrackingPage user={user} setMessage={setMessage} />}
         {tab === "archive" && (
@@ -744,8 +749,8 @@ function ChangePasswordDialog({ onClose, onSuccess }: { onClose: () => void; onS
 
 function tabTitle(tab: Tab, language: GridHeaderLanguage = "zh") {
   return language === "es"
-    ? { workspace: "Panel de la semana actual", "daily-payables": "Pagos diarios pendientes", "mexico-tracking": "Seguimiento de aprobaciones de México", archive: "Archivo histórico", admin: "Gestión de usuarios" }[tab]
-    : { workspace: "当前周工作台", "daily-payables": "每日应付", "mexico-tracking": "墨西哥审批跟进", archive: "历史归档", admin: "用户管理" }[tab];
+    ? { workspace: "Panel de la semana actual", "cost-centers": "Centros de costos", "daily-payables": "Pagos diarios pendientes", "mexico-tracking": "Seguimiento de aprobaciones de México", archive: "Archivo histórico", admin: "Gestión de usuarios" }[tab]
+    : { workspace: "当前周工作台", "cost-centers": "成本中心", "daily-payables": "每日应付", "mexico-tracking": "墨西哥审批跟进", archive: "历史归档", admin: "用户管理" }[tab];
 }
 
 type DailyTrendCurrency = "CNY_EQ" | CurrencyCode;
@@ -4408,6 +4413,7 @@ function MobileRequestCardList({
     empty: "No hay solicitudes que coincidan con los filtros.",
     company: "Empresa a pagar",
     applicant: "Solicitante",
+    businessUnit: "Unidad de negocio del solicitante",
     accountNature: "Tipo de cuenta",
     expectedPaymentAccount: "Cuenta de pago prevista",
     payable: "Monto a pagar",
@@ -4425,6 +4431,7 @@ function MobileRequestCardList({
     empty: "没有符合当前筛选条件的请款。",
     company: "应付款公司",
     applicant: "申请人",
+    businessUnit: "业务单元",
     accountNature: "账户性质",
     expectedPaymentAccount: "预计支付账户",
     payable: "应付金额",
@@ -4461,6 +4468,7 @@ function MobileRequestCardList({
             </div>
             <dl className="mobile-request-context">
               <div><dt>{labels.applicant}</dt><dd>{applicant}</dd></div>
+              <div><dt>{labels.businessUnit}</dt><dd>{row.business_unit || "—"}</dd></div>
               <div><dt>{labels.accountNature}</dt><dd>{row.payment_account || "—"}</dd></div>
               <div><dt>{labels.expectedPaymentAccount}</dt><dd>{row.expected_payment_account || "—"}</dd></div>
             </dl>
@@ -6951,6 +6959,7 @@ function withPaymentAmountChange<T extends Partial<PaymentRequest>>(
   value: unknown,
 ): T {
   const next = { ...request, [field]: value } as T;
+  if (field === "applicant" && value !== request.applicant) next.business_unit = null;
   if (!moneyFields.has(field) && field !== "finance_review") return next;
 
   const amount = optionalNumber(next.amount);

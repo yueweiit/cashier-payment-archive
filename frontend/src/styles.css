@@ -1480,6 +1480,30 @@ textarea {
   background: #faf7ef;
 }
 
+.cost-center-directory {
+  align-self: start;
+  max-height: 75vh;
+  background: #fff;
+}
+
+.cost-center-directory .data-table {
+  min-width: 850px;
+}
+
+.cost-center-directory td {
+  vertical-align: middle;
+}
+
+.cost-center-directory td strong {
+  color: #216860;
+}
+
+.cost-center-directory td small {
+  display: block;
+  margin-top: 3px;
+  color: #526774;
+}
+
 .editable-grid {
   table-layout: auto;
   width: max-content;

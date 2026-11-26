@@ -16,6 +16,7 @@ from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from .cost_centers import business_unit_for_applicant, effective_request_applicant
 from .sheet_names import DINGTALK_WORKBENCH_SHEETS, canonical_sheet_name, workbench_registered_sheet, workbench_sheet_name
 
 
@@ -154,6 +155,7 @@ SHEET_HEADERS = {
 for _headers in SHEET_HEADERS.values():
     if "申请人" not in _headers:
         _headers.insert(_headers.index("钉钉申请单号") + 1, "申请人")
+    _headers.insert(_headers.index("钉钉申请单号") + 1, "业务单元")
     if "预计支付账户" not in _headers:
         _headers.insert(_headers.index("付款账户") + 1, "预计支付账户")
     if "请款标识" not in _headers:
@@ -1290,6 +1292,7 @@ def write_sheet(ws, kind: str, sheet_name: str, records: List[Dict[str, Any]], a
 def values_for_headers(headers: List[str], record: Dict[str, Any]) -> List[Any]:
     values = []
     remark_used = False
+    applicant = effective_request_applicant(record)
     for header in headers:
         if header == "序号":
             values.append(None)
@@ -1298,9 +1301,9 @@ def values_for_headers(headers: List[str], record: Dict[str, Any]) -> List[Any]:
         elif header == "钉钉申请单号":
             values.append(record.get("dingding_id"))
         elif header == "申请人":
-            manual_applicant = record.get("applicant")
-            external_source = (record.get("raw_extra") or {}).get("external_source") or {}
-            values.append(manual_applicant if manual_applicant is not None else external_source.get("applicant"))
+            values.append(applicant)
+        elif header == "业务单元":
+            values.append(business_unit_for_applicant(applicant))
         elif header == "付款账户":
             values.append(record.get("payment_account"))
         elif header == "预计支付账户":

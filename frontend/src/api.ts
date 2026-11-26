@@ -4,6 +4,18 @@ export type MexicoAccessScope = "all" | "participant" | "none";
 export type AuthMode = "local" | "hybrid" | "eims";
 export type SheetGroupPermissionState = "none" | "partial" | "all";
 
+export type CostCenterEntry = {
+  number: number;
+  name: string;
+  foreign_name: string;
+  business_subject: string;
+  business_unit: string;
+  cost_center: string;
+  department: string;
+  position: string;
+  position_translation: string;
+};
+
 export type User = {
   id: number;
   username: string;
@@ -285,6 +297,7 @@ export type PaymentRequest = {
   erp_payment_owner?: "deeplinkerp" | null;
   dingding_id?: string;
   applicant?: string | null;
+  business_unit?: string | null;
   payment_account?: string;
   expected_payment_account?: string;
   expense_type?: string;
@@ -922,6 +935,7 @@ export const api = {
     request<{ user: User }>("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
   logout: () => request<{ status: string; redirect_url?: string; eims_logout_unavailable?: boolean }>("/api/auth/logout", { method: "POST" }),
   me: () => request<{ user: User }>("/api/me"),
+  costCenters: (signal?: AbortSignal) => request<{ entries: CostCenterEntry[] }>("/api/cost-centers", { signal }),
   changePassword: (payload: ChangePasswordPayload) =>
     request<{ status: string; signed_out_sessions: number }>("/api/auth/change-password", { method: "POST", body: JSON.stringify(payload) }),
   dailyPayablesSummary: (selectedDate: string) =>

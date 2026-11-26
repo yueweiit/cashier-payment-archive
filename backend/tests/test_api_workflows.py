@@ -332,6 +332,37 @@ def login(client: TestClient, username: str = "admin", password: str = "admin123
     assert response.status_code == 200
 
 
+def test_cost_center_unit_follows_the_workbench_applicant_in_grid_and_export():
+    with TestClient(app) as client:
+        assert client.get("/api/cost-centers").status_code == 401
+        login(client)
+        directory = client.get("/api/cost-centers").json()["entries"]
+        assert [entry["number"] for entry in directory] == list(range(1, 22))
+        batch_id = client.post("/api/batches", json={"name": "cost-center-grid"}).json()["batch"]["id"]
+        url = f"/api/batches/{batch_id}/requests"
+        request = client.post(url, json={
+            "dingding_id": "COST-1", "summary": "申请人归属验证", "source_sheet": "悦为智能",
+            "amount": 100, "bu": "原BU", "raw_extra": {"external_source": {"applicant": "曹舒婷"}},
+        }).json()["request"]
+        assert request["business_unit"] == "施鸣坤"
+        edited = client.patch(f"{url}/{request['id']}", json={"applicant": "尹桂仪"}).json()["request"]
+        assert edited["business_unit"] == "HR中心"
+        row = client.get(url).json()["requests"][0]
+        assert (row["business_unit"], row["bu"]) == ("HR中心", "原BU")
+
+        exported = client.get(f"/api/batches/{batch_id}/export.xlsx", params={"filtered": True, "q": "COST-1"})
+        book = load_workbook(io.BytesIO(exported.content), read_only=True)
+        try:
+            for title, header_number in [("全部", 2), ("悦为智能", 1)]:
+                headers, values = list(book[title].values)[header_number - 1:header_number + 1]
+                assert values[headers.index("业务单元")] == "HR中心"
+        finally:
+            book.close()
+
+        cleared = client.patch(f"{url}/{request['id']}", json={"applicant": ""}).json()["request"]
+        assert cleared["business_unit"] is None
+
+
 @pytest.fixture(autouse=True)
 def legacy_workflow_test_sheets_are_china(request, monkeypatch):
     """Keep pre-region workflow fixtures explicit about their original scope.
@@ -1165,6 +1196,20 @@ def test_request_grid_preferences_are_saved_per_user():
         assert "summary" in default_preference.json()["preference"]["order"]
         assert "expected_payment_account" in default_preference.json()["preference"]["order"]
         assert "expected_payment_account" not in default_preference.json()["preference"]["hidden"]
+        assert default_preference.json()["preference"]["order"][:2] == ["dingding_id", "business_unit"]
+        assert "business_unit" not in default_preference.json()["preference"]["hidden"]
+
+        legacy = admin_client.put(
+            "/api/me/preferences/request-grid",
+            json={"order": ["summary", "dingding_id", "applicant"], "hidden": ["applicant"]},
+        ).json()["preference"]
+        assert legacy["order"][:4] == ["summary", "dingding_id", "business_unit", "applicant"]
+        custom = admin_client.put(
+            "/api/me/preferences/request-grid",
+            json={"order": ["dingding_id", "summary", "business_unit"], "hidden": ["business_unit"]},
+        ).json()["preference"]
+        assert custom["order"][:3] == ["dingding_id", "summary", "business_unit"]
+        assert "business_unit" in custom["hidden"]
 
         saved = admin_client.put(
             "/api/me/preferences/request-grid",

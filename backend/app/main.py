@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .attachment_io import save_embedded_image_attachments, save_embedded_payment_vouchers
+from .cost_centers import COST_CENTERS, business_unit_for_applicant, effective_request_applicant
 from .batch_operations import (
     BatchOperationLease,
     acquire_or_reuse_batch_operation,
@@ -494,6 +495,7 @@ MEXICO_ACCESS_SCOPES = {"all", "participant", "none"}
 REQUEST_GRID_PREFERENCE_KEY = "request_grid_v1"
 REQUEST_GRID_COLUMN_KEYS = [
     "dingding_id",
+    "business_unit",
     "source_sheet",
     "applicant",
     "payment_account",
@@ -525,6 +527,7 @@ REQUEST_GRID_COLUMN_KEYS = [
 ]
 REQUEST_GRID_DEFAULT_VISIBLE = [
     "dingding_id",
+    "business_unit",
     "source_sheet",
     "payment_account",
     "expected_payment_account",
@@ -1403,6 +1406,11 @@ def me(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
         return {"user": user_public_with_permissions(conn, user)}
 
 
+@app.get("/api/cost-centers", dependencies=[Depends(current_user)])
+def list_cost_centers() -> Dict[str, Any]:
+    return {"entries": COST_CENTERS}
+
+
 def normalized_request_grid_preference(value: Any = None) -> Dict[str, Any]:
     source = value if isinstance(value, dict) else {}
     requested_order = source.get("order") if isinstance(source.get("order"), list) else []
@@ -1413,6 +1421,8 @@ def normalized_request_grid_preference(value: Any = None) -> Dict[str, Any]:
         normalized = str(key or "").strip()
         if normalized in allowed and normalized not in order:
             order.append(normalized)
+    if "dingding_id" in order and "business_unit" not in order:
+        order.insert(order.index("dingding_id") + 1, "business_unit")
     order.extend(key for key in REQUEST_GRID_COLUMN_KEYS if key not in order)
     hidden = {
         str(key or "").strip()
@@ -2244,6 +2254,7 @@ def workbench_pending_sql(prefix: str = "") -> str:
 def workbench_request(row: sqlite3.Row | Dict[str, Any], *, for_export: bool = False) -> Dict[str, Any]:
     request = row_to_dict(row)
     if not for_export:
+        request["business_unit"] = business_unit_for_applicant(effective_request_applicant(request))
         request["workbench_sheet"] = workbench_sheet_name(request.get("source_sheet"), request.get("raw_extra"))
     refused = request.pop("payment_refused", None)
     if refused is None:

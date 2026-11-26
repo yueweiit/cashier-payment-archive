@@ -1,5 +1,6 @@
 import {
   Archive,
+  Building2,
   CalendarDays,
   ChevronDown,
   FileSpreadsheet,
@@ -16,7 +17,7 @@ import {
 } from "react";
 import { useLanguage } from "./i18n";
 
-export type AppTab = "workspace" | "daily-payables" | "mexico-tracking" | "archive" | "admin";
+export type AppTab = "workspace" | "cost-centers" | "daily-payables" | "mexico-tracking" | "archive" | "admin";
 
 export type AppNavigationProps = {
   tab: AppTab;
@@ -36,6 +37,7 @@ export function AppNavigation({ tab, canAdmin, canMexico, onSelect }: AppNavigat
   const items = useMemo<NavigationItem[]>(() => {
     const available: NavigationItem[] = [
       { tab: "workspace", label: t("工作台", "Panel de trabajo"), icon: FileSpreadsheet },
+      { tab: "cost-centers", label: t("成本中心", "Centros de costos"), icon: Building2 },
       { tab: "daily-payables", label: t("每日应付", "Pagos diarios pendientes"), icon: CalendarDays },
     ];
     if (canMexico) available.push({ tab: "mexico-tracking", label: t("墨西哥审批", "Aprobaciones de México"), icon: MapPinned });
