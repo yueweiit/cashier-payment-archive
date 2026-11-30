@@ -932,8 +932,7 @@ textarea {
 
 .create-box > *,
 .date-row > *,
-.batch-list > *,
-.rollover-box > * {
+.batch-list > * {
   min-width: 0;
   max-width: 100%;
 }
@@ -943,12 +942,6 @@ textarea {
 .side-panel button {
   min-width: 0;
   max-width: 100%;
-}
-
-.rollover-box {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid #dce5ea;
 }
 
 .rollover-actions {
@@ -1183,12 +1176,6 @@ textarea {
 .payment-detail-chip.refused {
   color: #944b42;
   background: #faeeeb;
-}
-
-.rollover-policy-note {
-  color: #5f6f78;
-  font-size: 12px;
-  line-height: 1.6;
 }
 
 .bulk-bar {
@@ -2243,10 +2230,82 @@ textarea {
   font-size: 18px;
 }
 
-.modal-panel .rollover-box {
-  margin-top: 0;
-  padding-top: 0;
-  border-top: 0;
+.batch-creation-archive {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #dce5ea;
+}
+
+.batch-creation-archive small {
+  color: #526774;
+  overflow-wrap: anywhere;
+}
+
+.batch-creation-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.batch-creation-options legend {
+  margin-bottom: 6px;
+  padding: 0;
+  font-size: 14px;
+}
+
+.batch-creation-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #d7e0e5;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.batch-creation-option:has(input:checked) {
+  border-color: #21766f;
+  background: #eef8f6;
+}
+
+.batch-creation-option input {
+  flex: 0 0 auto;
+  width: auto;
+  margin: 2px 0 0;
+  accent-color: #21766f;
+}
+
+.batch-creation-option small {
+  display: block;
+  margin-top: 4px;
+  color: #526774;
+  line-height: 1.5;
+}
+
+.batch-creation-form :is(input, select) {
+  min-width: 0;
+}
+
+.batch-creation-form button {
+  white-space: normal;
+}
+
+.batch-creation-form button svg {
+  flex-shrink: 0;
+}
+
+@media (max-width: 480px) {
+  .batch-creation-options {
+    grid-template-columns: 1fr;
+  }
 }
 
 .change-password-modal {
@@ -4007,6 +4066,17 @@ textarea {
   .batch-primary-actions > button,
   .batch-more {
     flex: 1 1 160px;
+  }
+
+  .batch-primary-actions > button,
+  .import-toolbar-quick-actions > button {
+    min-width: 0;
+    white-space: normal;
+  }
+
+  .batch-primary-actions > button svg,
+  .import-toolbar-quick-actions > button svg {
+    flex-shrink: 0;
   }
 
   .batch-more > button {

@@ -1307,7 +1307,7 @@ function TopbarImportActions({
     if (!selectedBatch || selectedBatch.status !== "draft") return;
     const runningForCurrentBatch = syncOperation?.status === "running" && syncOperation.batch_id === selectedBatch.id;
     if (runningForCurrentBatch) {
-      if (!silent) setMessage(syncOperation.progress_message || "钉钉流程同步任务正在执行，可继续使用当前页面");
+      if (!silent) setMessage(syncOperation.progress_message || "正在同步钉钉状态，可以继续使用当前页面");
       return;
     }
     if (hasUnsavedChanges || busyAction !== null) return;
@@ -1318,8 +1318,8 @@ function TopbarImportActions({
         setSyncOperation(result.operation);
         if (!silent) {
           setMessage(result.reused
-            ? "已接入当前正在执行的钉钉同步任务，页面可继续操作"
-            : "钉钉流程同步已在后台开始，页面可继续操作");
+            ? "钉钉状态正在后台同步，可以继续使用当前页面"
+            : "钉钉状态同步已开始，可以继续使用当前页面");
         }
         return;
       }
@@ -1331,7 +1331,7 @@ function TopbarImportActions({
           ? `发现 ${result.payment_candidates} 条自动付款候选、${result.review_required} 条待核对`
           : `新增 ${result.auto_payments} 笔自动付款、${result.review_required} 条待核对`;
         const attachmentDetail = `新增 ${result.attachment_synced || 0} 个附件${result.attachment_failed ? `、${result.attachment_failed} 个失败` : ""}`;
-        setMessage(`钉钉流程同步完成：${detail}；${attachmentDetail}`);
+        setMessage(`钉钉状态同步完成：${detail}，${attachmentDetail}`);
         window.setTimeout(() => setMessage(""), 3000);
       }
     } catch (err) {
@@ -1350,9 +1350,9 @@ function TopbarImportActions({
       attachment_inventory: "正在查询附件清单",
       attachment_download: `正在同步 ${operation.progress_current}/${operation.progress_total} 个附件`,
       attachment_commit: "正在保存附件",
-      completed: "钉钉流程同步完成",
-      failed: "钉钉流程同步失败",
-    } as Record<string, string>)[operation.stage] || "正在同步钉钉流程";
+      completed: "钉钉状态同步完成",
+      failed: "钉钉状态同步失败",
+    } as Record<string, string>)[operation.stage] || "正在同步钉钉状态";
   }
 
   useEffect(() => {
@@ -1390,7 +1390,7 @@ function TopbarImportActions({
             ? `发现 ${result.payment_candidates || 0} 条自动付款候选、${result.review_required || 0} 条待核对`
             : `新增 ${result.auto_payments || 0} 笔自动付款、${result.review_required || 0} 条待核对`;
           const attachmentDetail = `新增 ${result.attachment_synced || 0} 个附件${result.attachment_failed ? `、${result.attachment_failed} 个失败` : ""}`;
-          setMessage(`钉钉流程同步完成：${paymentDetail}；${attachmentDetail}`);
+          setMessage(`钉钉状态同步完成：${paymentDetail}，${attachmentDetail}`);
           window.setTimeout(() => {
             setMessage("");
             setSyncOperation((current) => current?.id === operation.id ? null : current);
@@ -1400,7 +1400,7 @@ function TopbarImportActions({
         if (operation.status === "failed" || operation.status === "interrupted") {
           if (syncFinishedRef.current === operation.id) return;
           syncFinishedRef.current = operation.id;
-          setMessage(operation.failure_reason || "钉钉流程同步失败，请重试");
+          setMessage(operation.failure_reason || "钉钉状态同步失败，请重试");
           return;
         }
         timer = window.setTimeout(poll, 900);
@@ -1433,7 +1433,7 @@ function TopbarImportActions({
         <div className="import-toolbar-summary">
           <div className="import-toolbar-title">
             <strong>数据导入与同步</strong>
-            <small>常用同步直接执行，文件导入按需展开</small>
+            <small>导入钉钉请款或刷新已有请款的审批状态</small>
           </div>
           <div className="import-toolbar-quick-actions">
             <button
@@ -1441,10 +1441,10 @@ function TopbarImportActions({
               type="button"
               onClick={() => setExternalImportOpen(true)}
               disabled={!selectedBatch || selectedBatch.status !== "draft" || hasUnsavedChanges || busyAction !== null}
-              title={hasUnsavedChanges ? "请先保存或放弃未保存修改" : selectedBatch?.status === "archived" ? "只能向草稿批次导入" : "从钉钉支出中间表拉取"}
+              title={hasUnsavedChanges ? "请先保存或放弃未保存修改" : selectedBatch?.status === "archived" ? "只能向草稿批次导入" : "查找并导入钉钉请款"}
             >
               <Database size={15} />
-              从中间表拉取
+              钉钉流程同步
             </button>
             <button
               className="ghost-button compact-import-button"
@@ -1454,7 +1454,7 @@ function TopbarImportActions({
               title={hasUnsavedChanges ? "请先保存或放弃未保存修改" : selectedBatch?.status === "archived" ? "只能同步草稿批次" : "刷新审批状态、流程评论和可信付款证据"}
             >
               <RefreshCcw size={15} className={syncOperation?.status === "running" ? "sync-progress-spinner" : undefined} />
-              {syncOperation?.status === "running" && syncOperation.batch_id === selectedBatch?.id ? syncProgressLabel(syncOperation) : "同步钉钉流程"}
+              {syncOperation?.status === "running" && syncOperation.batch_id === selectedBatch?.id ? syncProgressLabel(syncOperation) : "钉钉状态同步"}
             </button>
             <button
               className={importToolsOpen ? "ghost-button active-toggle compact-import-button" : "ghost-button compact-import-button"}
@@ -2092,7 +2092,7 @@ function ExternalExpenseImportDialog({
   ] : [];
 
   return (
-    <Modal title="从钉钉支出中间表拉取" onClose={() => { if (!importing) onClose(); }} className="external-expense-modal">
+    <Modal title="钉钉流程同步" onClose={() => { if (!importing) onClose(); }} className="external-expense-modal">
       <form className="external-expense-filters" onSubmit={(event) => { event.preventDefault(); void queryPreview(true); }}>
         <div className="external-source-selector">
           <span>支出来源</span>
@@ -2254,7 +2254,7 @@ function Workspace({
   onImported: () => void;
   setMessage: (message: string) => void;
 }) {
-  const { language } = useLanguage();
+  const { language, t } = useLanguage();
   const isSmallScreen = useSmallScreen();
   const [gridRows, setGridRows] = useState<GridRow[]>([]);
   const [dirtyCells, setDirtyCells] = useState<Set<string>>(new Set());
@@ -2281,8 +2281,7 @@ function Workspace({
   const [sheetOrderSaving, setSheetOrderSaving] = useState(false);
   const [wrapText, setWrapText] = useState(false);
   const gridHeaderLanguage: GridHeaderLanguage = language;
-  const [createDialogOpen, setCreateDialogOpen] = useState(false);
-  const [rolloverDialogOpen, setRolloverDialogOpen] = useState(false);
+  const [batchCreation, setBatchCreation] = useState<"blank" | "rollover" | null>(null);
   const [editing, setEditing] = useState<Partial<PaymentRequest> | null>(null);
   const [editorDraft, setEditorDraft] = useState<Partial<PaymentRequest> | null>(null);
   const [editorDirty, setEditorDirty] = useState(false);
@@ -2525,6 +2524,17 @@ function Workspace({
   function guardedSelectBatch(id: number) {
     if (hasUnsavedChanges && !window.confirm("当前表格有未保存更改，切换批次会丢失这些更改。继续切换吗？")) return;
     setSelectedBatchId(id);
+  }
+
+  async function finishBatchCreation(batch: Batch, message: string) {
+    setBatchCreation(null);
+    try {
+      await reloadBatches();
+      guardedSelectBatch(batch.id);
+      setMessage(message);
+    } catch {
+      setMessage(`${message} · ${t("批次列表刷新失败，请刷新页面查看。", "No se pudo actualizar la lista de lotes. Recargue la página.")}`);
+    }
   }
 
   async function saveRequest(payload: Partial<PaymentRequest>) {
@@ -3092,23 +3102,14 @@ function Workspace({
           <h2>还没有批次</h2>
           <p>{canManageBatchOperations ? "先创建一个本周草稿，再开始录入或从 Excel 导入。" : "当前还没有可查看的批次，请联系管理员。"}</p>
           {canManageBatchOperations && (
-            <button className="primary-button" onClick={() => setCreateDialogOpen(true)}>
+            <button className="primary-button" type="button" onClick={() => setBatchCreation("blank")}>
               <Plus size={16} />
               新建批次
             </button>
           )}
         </section>
-        {createDialogOpen && (
-          <Modal title="新建批次" onClose={() => setCreateDialogOpen(false)}>
-            <CreateBatchPanel
-              reloadBatches={reloadBatches}
-              setMessage={setMessage}
-              onCreated={(batch) => {
-                setCreateDialogOpen(false);
-                setSelectedBatchId(batch.id);
-              }}
-            />
-          </Modal>
+        {batchCreation === "blank" && (
+          <BatchCreationDialog onClose={() => setBatchCreation(null)} onCreated={finishBatchCreation} />
         )}
       </div>
     );
@@ -3130,7 +3131,7 @@ function Workspace({
               </label>
             </div>
             {canManageBatchOperations && (
-              <button className="ghost-button batch-create-button" onClick={() => setCreateDialogOpen(true)}>
+              <button className="ghost-button batch-create-button" type="button" onClick={() => setBatchCreation("blank")}>
                 <Plus size={16} />
                 新建批次
               </button>
@@ -3148,9 +3149,9 @@ function Workspace({
           </div>
           <div className={`batch-primary-actions${isSmallScreen && !mobileToolsOpen ? " mobile-tools-collapsed" : ""}`}>
             {canManageBatchOperations && (
-              <button className="primary-button" onClick={() => setRolloverDialogOpen(true)}>
+              <button className="primary-button" type="button" onClick={() => setBatchCreation("rollover")}>
                 <Archive size={16} />
-                从上周生成本周
+                {t("归档并新建申请单")}
               </button>
             )}
             {selectedBatch.status === "draft" && canArchiveBatch && (
@@ -3629,31 +3630,15 @@ function Workspace({
           />
         )}
       </section>
-      {createDialogOpen && (
-        <Modal title="新建批次" onClose={() => setCreateDialogOpen(false)}>
-          <CreateBatchPanel
-            reloadBatches={reloadBatches}
-            setMessage={setMessage}
-            onCreated={(batch) => {
-              setCreateDialogOpen(false);
-              guardedSelectBatch(batch.id);
-            }}
-          />
-        </Modal>
-      )}
-      {rolloverDialogOpen && (
-        <Modal title="从上周生成本周" onClose={() => setRolloverDialogOpen(false)}>
-          <RolloverPanel
-            batches={batches}
-            selectedBatch={selectedBatch}
-            onCreated={async (batch) => {
-              setRolloverDialogOpen(false);
-              await reloadBatches();
-              guardedSelectBatch(batch.id);
-            }}
-            setMessage={setMessage}
-          />
-        </Modal>
+      {batchCreation && (
+        <BatchCreationDialog
+          sourceBatches={batchCreation === "rollover" ? batches : undefined}
+          selectedBatch={selectedBatch}
+          onArchive={batchCreation === "rollover" && canArchiveBatch && selectedBatch.status === "draft" ? archiveCurrentBatch : undefined}
+          archiveDisabled={hasUnsavedChanges || editorDirty}
+          onClose={() => setBatchCreation(null)}
+          onCreated={finishBatchCreation}
+        />
       )}
       {editing && (
         <RequestEditor
@@ -3751,91 +3736,202 @@ function Workspace({
   );
 }
 
-function CreateBatchPanel({
-  reloadBatches,
-  setMessage,
+function BatchCreationDialog({
+  sourceBatches,
+  selectedBatch,
+  onArchive,
+  archiveDisabled = false,
+  onClose,
   onCreated,
 }: {
-  reloadBatches: () => Promise<void>;
-  setMessage: (message: string) => void;
-  onCreated?: (batch: Batch) => void;
+  sourceBatches?: Batch[];
+  selectedBatch?: Batch;
+  onArchive?: () => Promise<void>;
+  archiveDisabled?: boolean;
+  onClose: () => void;
+  onCreated: (batch: Batch, message: string) => Promise<void>;
 }) {
-  const [name, setName] = useState("");
+  const { t } = useLanguage();
+  const [fromPrevious, setFromPrevious] = useState(Boolean(sourceBatches));
+  const [sourceBatchId, setSourceBatchId] = useState(selectedBatch?.id ?? sourceBatches?.[0]?.id ?? "");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  const [nameTouched, setNameTouched] = useState(false);
+  const [customName, setCustomName] = useState<string | null>(null);
+  const [pending, setPending] = useState<RolloverCopyMode | "blank" | "archive" | null>(null);
+  const [error, setError] = useState("");
+  const sourceBatch = sourceBatches?.find((batch) => batch.id === sourceBatchId);
   const generatedName = formatBatchName(startDate, endDate);
+  const name = customName ?? generatedName;
   const invalidDateRange = isInvalidDateRange(startDate, endDate);
-  const canCreate = Boolean(startDate && endDate && name.trim() && !invalidDateRange);
+  const busy = pending !== null;
+  const canCreate = Boolean(startDate && endDate && name.trim() && !invalidDateRange && !busy && (!fromPrevious || sourceBatch));
 
-  useEffect(() => {
-    if (!nameTouched) setName(generatedName);
-  }, [generatedName, nameTouched]);
-
-  async function create() {
+  async function create(copyMode?: RolloverCopyMode) {
     if (!canCreate) return;
-    const res = await api.createBatch({ name, start_date: startDate, end_date: endDate });
-    setName("");
-    setStartDate("");
-    setEndDate("");
-    setNameTouched(false);
-    await reloadBatches();
-    onCreated?.(res.batch);
-    setMessage("批次已创建");
+    setPending(copyMode ?? "blank");
+    setError("");
+    const payload = { name, start_date: startDate, end_date: endDate };
+    try {
+      if (!copyMode) {
+        const { batch } = await api.createBatch(payload);
+        await onCreated(batch, t("批次已创建", "Lote creado"));
+        return;
+      }
+      if (!sourceBatch) throw new Error(t("请选择来源批次", "Seleccione el lote de origen"));
+      const result = await api.rolloverBatch(sourceBatch.id, {
+        ...payload,
+        copy_mode: copyMode,
+        expected_batch_version: sourceBatch.version,
+      });
+      const message = copyMode === "all"
+        ? t(`已生成本周草稿，复制 ${result.copied_count} 条记录`, `Borrador semanal creado con ${result.copied_count} registros`)
+        : t(`已生成本周草稿，复制 ${result.copied_count} 条未完成记录`, `Borrador semanal creado con ${result.copied_count} registros pendientes`);
+      const localStatusNote = t("。钉钉暂时无法连接，已按本地审批状态结转。", ". DingTalk no está disponible. Se usaron los estados de aprobación locales.");
+      await onCreated(result.batch, result.workflow_check_unavailable ? message + localStatusNote : message);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setPending(null);
+    }
   }
 
-  function regenerateName() {
-    setName(generatedName);
-    setNameTouched(false);
+  async function archive() {
+    if (!onArchive || !selectedBatch || archiveDisabled || busy) return;
+    if (!window.confirm(t(`确认归档批次「${selectedBatch.name}」？`, `¿Archivar el lote «${selectedBatch.name}»?`))) return;
+    setPending("archive");
+    setError("");
+    try {
+      await onArchive();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setPending(null);
+    }
+  }
+
+  function selectCreationMode(copyFromSource: boolean) {
+    setFromPrevious(copyFromSource);
+    setError("");
   }
 
   return (
-    <div className="create-box">
-      <div className="section-title">新批次</div>
-      <div className="date-row">
-        <input
-          type="date"
-          value={startDate}
-          onInput={(event) => setStartDate(event.currentTarget.value)}
-          onChange={(event) => setStartDate(event.currentTarget.value)}
-        />
-        <input
-          type="date"
-          value={endDate}
-          onInput={(event) => setEndDate(event.currentTarget.value)}
-          onChange={(event) => setEndDate(event.currentTarget.value)}
-        />
-      </div>
-      {invalidDateRange && <p className="error-text">结束日期不能早于开始日期</p>}
-      <input
-        value={name}
-        onChange={(event) => {
-          setNameTouched(true);
-          setName(event.target.value);
-        }}
-        placeholder="选择日期后自动生成批次名称"
-      />
-      {nameTouched && generatedName && (
-        <button className="ghost-button" onClick={regenerateName} type="button">
-          <RefreshCcw size={16} />
-          按日期重新生成
-        </button>
+    <Modal title={sourceBatches ? t("归档并新建申请单") : t("新建批次")} onClose={onClose} closeDisabled={busy}>
+      {onArchive && selectedBatch && (
+        <div className="batch-creation-archive">
+          <small>{t("当前批次", "Lote actual")} <strong>{selectedBatch.name}</strong></small>
+          <button
+            className="ghost-button"
+            type="button"
+            onClick={archive}
+            disabled={archiveDisabled || busy}
+            title={archiveDisabled ? t("请先保存表格更改，再修改批次状态", "Guarde los cambios del lote antes de archivarlo") : undefined}
+          >
+            <Archive size={15} />
+            {pending === "archive" ? t("归档中", "Archivando") : t("归档当前批次", "Archivar lote actual")}
+          </button>
+        </div>
       )}
-      <button className="primary-button" onClick={create} disabled={!canCreate}>
-        <Plus size={16} />
-        创建
-      </button>
-    </div>
+      <form className="create-box batch-creation-form" onSubmit={(event) => {
+        event.preventDefault();
+        void create(fromPrevious ? "unfinished" : undefined);
+      }}>
+        {sourceBatches && (
+          <fieldset className="batch-creation-options" disabled={busy}>
+            <legend>{t("新建方式", "Modo de creación")}</legend>
+            <label className="batch-creation-option">
+              <input type="radio" name="batch-creation-mode" checked={fromPrevious} onChange={() => selectCreationMode(true)} autoFocus />
+              <span>
+                <strong>{t("从上周生成本周", "Generar desde la semana anterior")}</strong>
+                <small>{t("选取来源批次，复制未完成项或全部可结转记录。", "Elija un lote de origen y copie las solicitudes pendientes o todas las que se puedan trasladar.")}</small>
+              </span>
+            </label>
+            <label className="batch-creation-option">
+              <input type="radio" name="batch-creation-mode" checked={!fromPrevious} onChange={() => selectCreationMode(false)} />
+              <span>
+                <strong>{t("新建空白申请单", "Crear un lote en blanco")}</strong>
+                <small>{t("从空白批次开始，可手动录入或导入。", "Empiece con un lote vacío para capturar o importar nuevas solicitudes.")}</small>
+              </span>
+            </label>
+          </fieldset>
+        )}
+        {fromPrevious && sourceBatches && (
+          <label>
+            {t("来源批次", "Lote de origen")}
+            <select value={sourceBatch?.id ?? ""} onChange={(event) => setSourceBatchId(Number(event.target.value))} disabled={busy}>
+              <option value="" disabled>{t("请选择来源批次", "Seleccione el lote de origen")}</option>
+              {sourceBatches.map((batch) => (
+                <option key={batch.id} value={batch.id}>
+                  {batch.name}{batch.id === selectedBatch?.id ? t("（当前）", " (actual)") : ""} · {batch.status === "archived" ? t("已归档", "Archivado") : t("草稿", "Borrador")} · {t(`${batch.request_count || 0} 条`, `${batch.request_count || 0} registros`)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <div className="date-row">
+          <label>
+            {t("开始日期", "Fecha inicial")}
+            <input type="date" value={startDate} onChange={(event) => setStartDate(event.currentTarget.value)} disabled={busy} autoFocus={!sourceBatches} />
+          </label>
+          <label>
+            {t("结束日期", "Fecha final")}
+            <input type="date" value={endDate} onChange={(event) => setEndDate(event.currentTarget.value)} disabled={busy} />
+          </label>
+        </div>
+        {invalidDateRange && <p className="error-text">{t("结束日期不能早于开始日期", "La fecha final no puede ser anterior a la inicial")}</p>}
+        <label>
+          {t("批次名称", "Nombre del lote")}
+          <input
+            value={name}
+            onChange={(event) => setCustomName(event.target.value)}
+            placeholder={t("选择日期后自动生成批次名称", "El nombre se genera al elegir las fechas")}
+            disabled={busy}
+          />
+        </label>
+        {customName !== null && generatedName && (
+          <button className="ghost-button" onClick={() => setCustomName(null)} type="button" disabled={busy}>
+            <RefreshCcw size={16} />
+            {t("按日期重新生成", "Restablecer nombre por fechas")}
+          </button>
+        )}
+        {error && <p className="error-text" role="alert">{error}</p>}
+        {fromPrevious ? (
+          <>
+            <div className="rollover-actions">
+              <button className="primary-button" type="submit" disabled={!canCreate}>
+                <Archive size={16} />
+                {pending === "unfinished" ? t("复制中", "Copiando") : t("复制未完成项", "Copiar pendientes")}
+              </button>
+              <button className="ghost-button" type="button" onClick={() => void create("all")} disabled={!canCreate}>
+                <Archive size={16} />
+                {pending === "all" ? t("复制中", "Copiando") : t("复制全部", "Copiar todo")}
+              </button>
+            </div>
+            <p className="form-hint">{t("拒绝付款已完成处理，两种复制方式均不结转到下一周。")}</p>
+          </>
+        ) : (
+          <button className="primary-button" type="submit" disabled={!canCreate}>
+            <Plus size={16} />
+            {pending === "blank" ? t("创建中", "Creando") : sourceBatches ? t("创建空白批次", "Crear lote en blanco") : t("创建", "Crear")}
+          </button>
+        )}
+      </form>
+    </Modal>
   );
 }
 
-function Modal({ title, onClose, children, className = "" }: { title: string; onClose: () => void; children: ReactNode; className?: string }) {
+function Modal({ title, onClose, children, className = "", closeDisabled = false }: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+  className?: string;
+  closeDisabled?: boolean;
+}) {
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
+    <div className="modal-backdrop" role="presentation" onMouseDown={closeDisabled ? undefined : onClose}>
       <section className={`modal-panel ${className}`.trim()} role="dialog" aria-modal="true" aria-label={title} onMouseDown={(event) => event.stopPropagation()}>
         <div className="modal-head">
           <h2>{title}</h2>
-          <button className="ghost-button" onClick={onClose} type="button">关闭</button>
+          <button className="ghost-button" onClick={onClose} type="button" disabled={closeDisabled}>关闭</button>
         </div>
         {children}
       </section>
@@ -4270,128 +4366,6 @@ function HistoricalCurrencyRestoreDialog({ batch, onClose, onApplied }: { batch:
         <button className="primary-button" type="button" onClick={applyRestore} disabled={!selected.size || busy || (batch.status === "archived" && !reason.trim())}>{busy ? "恢复中" : `恢复选中 ${selected.size} 条`}</button>
       </div>
     </Modal>
-  );
-}
-
-function RolloverPanel({
-  batches,
-  selectedBatch,
-  onCreated,
-  setMessage,
-}: {
-  batches: Batch[];
-  selectedBatch?: Batch | null;
-  onCreated: (batch: Batch) => void;
-  setMessage: (message: string) => void;
-}) {
-  const defaultSource = selectedBatch?.id || batches.find((batch) => batch.status === "archived")?.id || batches[0]?.id || "";
-  const [sourceBatchId, setSourceBatchId] = useState<number | "">(defaultSource);
-  const [name, setName] = useState("");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
-  const [nameTouched, setNameTouched] = useState(false);
-  const [copyingMode, setCopyingMode] = useState<RolloverCopyMode | null>(null);
-  const [rolloverError, setRolloverError] = useState("");
-  const generatedName = formatBatchName(startDate, endDate);
-  const invalidDateRange = isInvalidDateRange(startDate, endDate);
-  const canRollover = Boolean(sourceBatchId && startDate && endDate && name.trim() && !invalidDateRange && !copyingMode);
-
-  useEffect(() => {
-    if (!sourceBatchId && defaultSource) setSourceBatchId(defaultSource);
-  }, [defaultSource, sourceBatchId]);
-
-  useEffect(() => {
-    if (!nameTouched) setName(generatedName);
-  }, [generatedName, nameTouched]);
-
-  async function rollover(copyMode: RolloverCopyMode) {
-    if (!canRollover) return;
-    setRolloverError("");
-    setCopyingMode(copyMode);
-    try {
-      const sourceBatch = batches.find((batch) => batch.id === Number(sourceBatchId));
-      if (!sourceBatch) throw new Error("来源批次不存在，请刷新后重试");
-      const res = await api.rolloverBatch(Number(sourceBatchId), {
-        name,
-        start_date: startDate,
-        end_date: endDate,
-        copy_mode: copyMode,
-        expected_batch_version: sourceBatch.version,
-      });
-      setName("");
-      setStartDate("");
-      setEndDate("");
-      setNameTouched(false);
-      onCreated(res.batch);
-      const copiedMessage = copyMode === "all" ? `已生成本周草稿，复制 ${res.copied_count} 条记录` : `已生成本周草稿，复制 ${res.copied_count} 条未完成记录`;
-      setMessage(res.workflow_check_unavailable ? `${copiedMessage}。钉钉暂时无法连接，已按本地审批状态结转。` : copiedMessage);
-    } catch (error) {
-      const detail = (error as Error).message || "生成本周批次失败";
-      setRolloverError(detail);
-      setMessage(detail);
-    } finally {
-      setCopyingMode(null);
-    }
-  }
-
-  function regenerateName() {
-    setName(generatedName);
-    setNameTouched(false);
-  }
-
-  return (
-    <div className="create-box rollover-box">
-      <div className="section-title">从上周生成本周</div>
-      <select value={sourceBatchId} onChange={(event) => setSourceBatchId(event.target.value ? Number(event.target.value) : "")}>
-        <option value="">选择来源批次</option>
-        {batches.map((batch) => (
-          <option key={batch.id} value={batch.id}>
-            {batch.name}{batch.id === selectedBatch?.id ? "（当前）" : ""} · {batch.status === "archived" ? "已归档" : "草稿"} · {batch.request_count || 0}条
-          </option>
-        ))}
-      </select>
-      <div className="date-row">
-        <input
-          type="date"
-          value={startDate}
-          onInput={(event) => setStartDate(event.currentTarget.value)}
-          onChange={(event) => setStartDate(event.currentTarget.value)}
-        />
-        <input
-          type="date"
-          value={endDate}
-          onInput={(event) => setEndDate(event.currentTarget.value)}
-          onChange={(event) => setEndDate(event.currentTarget.value)}
-        />
-      </div>
-      {invalidDateRange && <p className="error-text">结束日期不能早于开始日期</p>}
-      <input
-        value={name}
-        onChange={(event) => {
-          setNameTouched(true);
-          setName(event.target.value);
-        }}
-        placeholder="选择日期后自动生成本周批次名称"
-      />
-      {nameTouched && generatedName && (
-        <button className="ghost-button" onClick={regenerateName} type="button">
-          <RefreshCcw size={16} />
-          按日期重新生成
-        </button>
-      )}
-      {rolloverError && <p className="error-text" role="alert">{rolloverError}</p>}
-      <div className="rollover-actions">
-        <button className="ghost-button" onClick={() => rollover("unfinished")} disabled={!canRollover}>
-          <Archive size={16} />
-          {copyingMode === "unfinished" ? "复制中" : "复制未完成项"}
-        </button>
-        <button className="primary-button" onClick={() => rollover("all")} disabled={!canRollover}>
-          <Archive size={16} />
-          {copyingMode === "all" ? "复制中" : "复制全部"}
-        </button>
-      </div>
-      <p className="rollover-policy-note">拒绝付款已完成处理，两种复制方式均不结转到下一周。</p>
-    </div>
   );
 }
 
@@ -5346,7 +5320,7 @@ function RequestEditor({
                 <div className="workflow-empty-state">未在钉钉中间库匹配到该申请单号。</div>
               )}
               {!workflowLoading && !workflowError && form.dingding_id && workflow && workflow.events.length === 0 && workflow.lookup_status !== "unmatched" && workflow.lookup_status !== "conflict" && (
-                <div className="workflow-empty-state">尚无已缓存的流程记录，请点击“同步钉钉流程”。</div>
+                <div className="workflow-empty-state">尚无已缓存的流程记录，请点击「钉钉状态同步」。</div>
               )}
               {!!workflow?.events.length && (
                 <div className="workflow-timeline">
@@ -6130,7 +6104,7 @@ function ArchiveView({
 
 function auditActionLabel(action: string) {
   const labels: Record<string, string> = {
-    "external_expenses.metadata_sync": "同步钉钉流程",
+    "external_expenses.metadata_sync": "钉钉状态同步",
     "external_expenses.sync_timing": "钉钉同步耗时",
     "payment.auto_create_from_dingtalk": "钉钉流程自动生成付款",
   };
@@ -7112,7 +7086,7 @@ function ExternalApprovalBadge({
   const title = syncedAt
     ? `最近同步：${formatDateTime(syncedAt)}`
     : snapshot
-      ? "钉钉审批状态为导入时快照，可点击“同步钉钉流程”刷新"
+      ? "当前显示导入时的钉钉审批状态，可点击「钉钉状态同步」刷新"
       : undefined;
   return (
     <span className={`external-approval-badge ${state}`} title={title}>
