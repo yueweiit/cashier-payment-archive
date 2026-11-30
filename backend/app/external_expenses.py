@@ -23,6 +23,7 @@ from dotenv import dotenv_values
 from psycopg.rows import dict_row
 
 from .db import ROOT_DIR
+from .dingtalk_status import DINGTALK_EXPLICIT_REFUSAL_RESULTS
 from .expected_payment_account import resolve_expected_payment_account
 from .fx_rates import FxRateError, fetch_rates, multiply_money, normalize_currency
 from .mexico_tracking import resolve_region
@@ -37,9 +38,6 @@ PROCESS_SOURCE_CODES = {
     "logistics": LOGISTICS_PAYMENT_PROCESS_CODE,
 }
 ALLOWED_APPROVAL_STATUSES = ("COMPLETED", "RUNNING")
-DINGTALK_EXPLICIT_REFUSAL_RESULTS = frozenset({
-    "refuse", "refused", "reject", "rejected", "disagree", "disagreed",
-})
 ALLOWED_EXECUTION_REGION_PATTERN = r"(中国|china|墨西哥|m[eé]xico)"
 CHINA_WORKBENCH_EXECUTION_REGION_PATTERN = r"(中国|china)"
 CHINA_WORKBENCH_REGION_ERROR = "执行地区为墨西哥，不允许导入中国请款工作台"
@@ -1873,7 +1871,7 @@ def fetch_dingtalk_workflows(approval_nos: Iterable[str]) -> list[Dict[str, Any]
             instances.extend(
                 conn.execute(
                     """
-                    SELECT process_instance_id,
+                    SELECT corp_id, process_instance_id, process_code,
                            BTRIM(raw_payload->>'businessId') AS approval_no,
                            status,
                            result,
@@ -1918,14 +1916,23 @@ def fetch_dingtalk_workflows(approval_nos: Iterable[str]) -> list[Dict[str, Any]
                 if valid_applicant_name(row.get("name"))
             })
 
-    workflows: list[Dict[str, Any]] = []
-    seen_approval_nos: set[str] = set()
+    # Other workflow consumers rely on the first (latest) snapshot. Mexico also
+    # needs to know when this business number cannot safely identify one detail link.
+    latest_by_number: dict[str, dict] = {}
+    ambiguous_numbers = set()
     for instance in instances:
-        approval_no = _text(instance.get("approval_no")) or ""
-        if not approval_no or approval_no in seen_approval_nos:
+        approval_no = _text(instance.get("approval_no"))
+        if not approval_no:
             continue
-        seen_approval_nos.add(approval_no)
-        workflows.append(parse_dingtalk_workflow_instance(instance, user_names))
+        latest = latest_by_number.setdefault(approval_no, instance)
+        if any(instance.get(key) != latest.get(key) for key in ("corp_id", "process_instance_id", "process_code")):
+            ambiguous_numbers.add(approval_no)
+    workflows = []
+    for approval_no, latest in latest_by_number.items():
+        workflow = parse_dingtalk_workflow_instance(latest, user_names)
+        if approval_no in ambiguous_numbers:
+            workflow["ambiguous_instance_identity"] = True
+        workflows.append(workflow)
     return workflows
 
 

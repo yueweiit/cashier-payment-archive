@@ -5762,8 +5762,8 @@ textarea {
   gap: 5px;
 }
 
-.mexico-duration-actions > div:first-child { display: grid; gap: 2px; }
-.mexico-duration-actions > div + div { margin-top: 8px; }
+.mexico-node-age { display: grid; gap: 2px; }
+.mexico-node-age + .mexico-row-actions { margin-top: 8px; }
 
 .mexico-row-actions button {
   padding: 6px 8px;

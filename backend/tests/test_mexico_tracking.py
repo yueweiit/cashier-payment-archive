@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from backend.app.dingtalk_approval_links import approval_applink, cached_approval_links
 from backend.app.external_expenses import (
     discover_expense_workflows,
     parse_dingtalk_workflow_instance,
@@ -1023,15 +1025,17 @@ def test_workflow_snapshot_keeps_unknown_current_approver_id() -> None:
     assert snapshot["current_tasks"][0]["approver_name"] == "未识别人员（unknown-user-id）"
 
 
-@pytest.mark.parametrize("workflow_url", [None, "https://aflow.dingtalk.com/approval?procInstId=process-102"])
+@pytest.mark.parametrize("corp_id", [None, "ding-test"])
 def test_workflow_cache_is_idempotent_tracks_history_and_rebuilds_request_links(
-    isolated_db, workflow_url,
+    isolated_db, corp_id,
 ) -> None:
+    workflow_url = approval_applink(corp_id, "process-102")
     approval_no = "202608240102"
     workflow = parse_dingtalk_workflow_instance(
         {
             "approval_no": approval_no,
             "process_instance_id": "process-102",
+            "corp_id": corp_id,
             "status": "COMPLETED",
             "result": "agree",
             "title": "María López提交的采购支出",
@@ -1046,7 +1050,7 @@ def test_workflow_cache_is_idempotent_tracks_history_and_rebuilds_request_links(
                     remark="同意",
                 )
             ],
-            "tasks": [{"status": "COMPLETED", "pcUrl": workflow_url}],
+            "tasks": [{"status": "COMPLETED", "pcUrl": "aflow.dingtalk.com?procInsId=process-102"}],
             "updated_at": "2026-08-24T03:01:00Z",
         },
         {"ceo-user": "Eduardo Gómez"},
@@ -1389,6 +1393,61 @@ def test_mexico_discovery_cache_preserves_admin_region_override(isolated_db) -> 
             "resolved",
             1,
         )
+
+
+def test_approval_applink_opens_the_exact_instance_in_the_dingtalk_client():
+    link = approval_applink("dingOrg1", "instance_X-1")
+    outer = urlsplit(link)
+    assert (outer.scheme, outer.netloc, outer.path) == ("https", "applink.dingtalk.com", "/page/link")
+    assert parse_qs(outer.query)["targetDesktop"] == ["popupWindow"]
+    inner, = parse_qs(outer.query)["url"]
+    detail = urlsplit(inner)
+    assert (detail.scheme, detail.netloc, detail.path, detail.fragment) == (
+        "https", "aflow.dingtalk.com", "/dingtalk/mobile/homepage.htm", "approval",
+    )
+    params = parse_qs(detail.query)
+    assert (params["procInstId"], params["corpid"], params["dinghash"]) == (["instance_X-1"], ["dingOrg1"], ["approval"])
+    mobile, native = cached_approval_links(link, "instance_X-1")
+    assert mobile == link
+    desktop = urlsplit(native)
+    assert (desktop.scheme, desktop.netloc, desktop.path) == ("dingtalk", "dingtalkclient", "/page/link")
+    desktop_params = parse_qs(desktop.query)
+    assert desktop_params["pc_slide"] == ["true"]
+    assert desktop_params["targetDesktop"] == ["popupWindow"]
+    target = urlsplit(desktop_params["url"][0])
+    assert (target.scheme, target.netloc, target.path, target.fragment) == (
+        "https", "aflow.dingtalk.com", "/dingtalk/pc/query/pchomepage.htm", "/approval",
+    )
+    assert target.query == detail.query
+    assert cached_approval_links(link, "other") == (None, None)
+    assert cached_approval_links(link.replace("aflow.dingtalk.com", "evil.example"), "instance_X-1") == (None, None)
+    assert approval_applink("dingOrg1", "bad&procInstId=other") is None
+
+
+def test_regular_workflow_sync_replaces_legacy_link_for_list_detail_and_reminders(isolated_db):
+    with isolated_db.connect() as conn:
+        approval_no = "202608241200000000888"
+        _insert_mexico_tracking_row(conn, approval_no)
+        legacy = "https://aflow.dingtalk.com?procInsId=process-888&taskId=42"
+        conn.execute("UPDATE mexico_approval_tracking SET workflow_url=?", (legacy,))
+        conn.commit()
+        assert list_mexico_tracking(conn)["items"][0]["workflow_url"] is None
+        snapshot = {"approval_no": approval_no, "process_instance_id": "process-888",
+                    "corp_id": "dingOrg1", "status": "RUNNING", "workflow_url": legacy}
+        assert cache_mexico_workflow_snapshots(conn, [snapshot])["workflows_changed"] == 1
+        assert cache_mexico_workflow_snapshots(conn, [snapshot])["workflows_changed"] == 0
+        item = list_mexico_tracking(conn)["items"][0]
+        original = approval_applink("dingOrg1", "process-888")
+        assert item["workflow_url"] == original
+        assert item["workflow_desktop_url"] == cached_approval_links(original, "process-888")[1]
+        assert all(original in msg for msg in item["reminder"].values())
+        detail = get_mexico_tracking_detail(conn, item["id"])
+        assert detail["workflow_url"] == original
+        assert detail["workflow_desktop_url"] == item["workflow_desktop_url"]
+        missing = cache_mexico_workflow_snapshots(conn, [], requested_approval_nos=[approval_no])
+        assert (missing["workflow_urls_missing"], missing["workflows_changed"]) == (1, 1)
+        assert get_mexico_tracking_detail(conn, item["id"])["workflow_url"] is None
+        assert list_mexico_tracking(conn, view="pending")["total"] == 1
 
 
 def _insert_mexico_tracking_row(conn, approval_no: str = "202608241200000000888") -> None:
@@ -2120,3 +2179,65 @@ def test_stale_mexico_attachment_download_is_retried_after_interruption(isolated
             "SELECT attempts FROM mexico_approval_attachments WHERE id = ?",
             (attachment_id,),
         ).fetchone()[0] == 2
+
+
+def test_workflow_fetch_keeps_latest_snapshot_but_mexico_suppresses_ambiguous_identity(isolated_db, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from backend.app import external_expenses
+
+    number = "MX-AMBIGUOUS"
+    records = [
+        {"approval_no": number, "corp_id": corp, "process_instance_id": "process-888",
+         "process_code": "PROC-PURCHASE", "status": status}
+        for corp, status in [("dingFirst", "RUNNING"), ("dingOther", "COMPLETED")]
+    ]
+
+    class Source:
+        def execute(self, sql, params):
+            assert "process_code" in sql
+            return SimpleNamespace(fetchall=lambda: records)
+
+    monkeypatch.setattr(external_expenses, "source_database_config", lambda: SimpleNamespace(user_dbname="test"))
+    monkeypatch.setattr(external_expenses, "source_connection", lambda db: nullcontext(Source()))
+    workflows = external_expenses.fetch_dingtalk_workflows([number])
+    assert [(w["corp_id"], w["status"]) for w in workflows] == [("dingFirst", "RUNNING")]
+    with isolated_db.connect() as conn:
+        _insert_mexico_tracking_row(conn, number)
+        conn.execute("UPDATE mexico_approval_tracking SET workflow_url=?", (approval_applink("dingFirst", "process-888"),))
+        conn.commit()
+        result = cache_mexico_workflow_snapshots(conn, workflows)
+        assert result["workflow_urls_missing"] == 1
+        assert list_mexico_tracking(conn)["items"][0]["workflow_url"] is None
+
+
+@pytest.mark.parametrize(("instance", "code"), [("wrong-instance", "PROC-KNOWN"), ("process-888", "PROC-WRONG")])
+def test_workflow_identity_mismatch_cannot_replace_discovered_evidence_on_retry(isolated_db, instance, code):
+    number = "MX-KNOWN-INSTANCE"
+    snapshot = {"approval_no": number, "corp_id": "dingOrg", "process_instance_id": instance,
+                "process_code": code, "status": "COMPLETED"}
+    with isolated_db.connect() as conn:
+        _insert_mexico_tracking_row(conn, number)
+        conn.execute("UPDATE mexico_approval_tracking SET process_code='PROC-KNOWN', workflow_url=?",
+                     (approval_applink("dingOrg", "process-888"),))
+        conn.commit()
+        for _ in range(2):
+            cache_mexico_discovery_candidates(conn, [{"approval_no": number, "source_type": "purchase",
+                "resolved_region": "mexico", "workflow_status": "RUNNING"}])
+            result = cache_mexico_workflow_snapshots(conn, [snapshot])
+            assert result["workflow_urls_missing"] == 1
+            row = conn.execute("SELECT process_instance_id, process_code, workflow_url FROM mexico_approval_tracking").fetchone()
+            assert tuple(row) == ("process-888", "PROC-KNOWN", None)
+
+
+def test_mexico_refusal_aliases_and_agreement_use_same_list_and_reminder_rules(isolated_db):
+    refused = ["refuse", "refused", "reject", "rejected", "disagree", " DISAGREED "]
+    with isolated_db.connect() as conn:
+        for i, result in enumerate([*refused, "agree"]):
+            _insert_tracking_case(conn, approval_no=f"MX-R-{i}", sheet="YUEWEI MX", status="RUNNING", result=result)
+        pending = list_mexico_tracking(conn, view="pending")["items"]
+        history = list_mexico_tracking(conn, view="history")["items"]
+        assert [r["workflow_result"] for r in pending] == ["agree"]
+        assert pending[0]["reminder"]
+        assert {r["workflow_result"] for r in history} == set(refused)
+        assert all(not r.get("reminder") for r in history)

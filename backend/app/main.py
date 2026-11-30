@@ -7607,6 +7607,7 @@ def _run_mexico_tracking_sync(run_id: str, user: Dict[str, Any]) -> None:
                 workflow_summary = cache_mexico_workflow_snapshots(
                     conn,
                     workflows,
+                    requested_approval_nos=workflow_approval_nos,
                     manage_transaction=False,
                 )
                 conn.commit()

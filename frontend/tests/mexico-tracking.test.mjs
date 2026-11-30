@@ -13,29 +13,40 @@ const helperSource = readFileSync(new URL("../src/mexicoTracking.ts", import.met
 const pageSource = readFileSync(new URL("../src/MexicoTrackingPage.tsx", import.meta.url), "utf8");
 const styleSource = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
-test("original form links open a new window without opening the local detail", () => {
+test("original form links open the desktop app or mobile AppLink without opening the local detail", () => {
   const ast = ts.createSourceFile("MexicoTrackingPage.tsx", pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = ast.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "MexicoOriginalLink");
   assert.ok(component, "missing shared original form link");
   const compiled = ts.transpileModule(`import { ExternalLink } from "lucide-react";\n${component.getText(ast)}\nexport { MexicoOriginalLink };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2020 },
   });
-  const exports = {};
-  new Function("require", "exports", compiled.outputText)(createRequire(import.meta.url), exports);
-  const { MexicoOriginalLink } = exports;
-  assert.equal(MexicoOriginalLink({ workflowUrl: null, label: "原单" }), null);
-  for (const label of ["原单", "Original"]) {
-    const link = MexicoOriginalLink({ workflowUrl: "https://aflow.dingtalk.com/approval", label });
-    assert.equal(link.type, "a");
-    assert.equal(link.props.href, "https://aflow.dingtalk.com/approval");
-    assert.equal(link.props.target, "_blank");
-    assert.match(link.props.rel, /noopener/);
-    assert.match(renderToStaticMarkup(link), new RegExp(label));
-    let stopped = false;
-    link.props.onClick({ stopPropagation: () => { stopped = true; } });
-    assert.equal(stopped, true);
+  function linkFor(navigator) {
+    const exports = {};
+    new Function("require", "exports", "navigator", compiled.outputText)(createRequire(import.meta.url), exports, navigator);
+    return exports.MexicoOriginalLink;
   }
-  assert.equal((pageSource.match(/<MexicoOriginalLink\b/g) || []).length, 2, "desktop and mobile both expose the link");
+  const original = "https://applink.dingtalk.com/page/link?url=" + encodeURIComponent("https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?procInstId=test#approval");
+  const desktopUrl = "dingtalk://dingtalkclient/page/link?url=" + encodeURIComponent("https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?procInstId=test#/approval");
+  for (const [device, native] of [
+    [{ userAgent: "Chrome on macOS", platform: "MacIntel", maxTouchPoints: 0 }, true],
+    [{ userAgent: "Chrome on Android Mobile" }, false],
+    [{ userAgent: "Safari", platform: "MacIntel", maxTouchPoints: 5 }, false],
+  ]) {
+    const MexicoOriginalLink = linkFor(device);
+    assert.equal(MexicoOriginalLink({ workflowUrl: null, label: "原单" }), null);
+    for (const label of ["原单", "Original", "在钉钉中查看流程"]) {
+      const link = MexicoOriginalLink({ workflowUrl: original, desktopUrl, label });
+      assert.equal(link.type, "a");
+      assert.equal(link.props.href, native ? desktopUrl : original);
+      assert.equal(link.props.target, native ? undefined : "_blank");
+      assert.match(link.props.rel, /noopener/);
+      assert.match(renderToStaticMarkup(link), new RegExp(label));
+      let stopped = false;
+      link.props.onClick({ stopPropagation: () => { stopped = true; } });
+      assert.equal(stopped, true);
+    }
+  }
+  assert.equal((pageSource.match(/<MexicoOriginalLink\b/g) || []).length, 3, "desktop, mobile and detail all use the client link");
   assert.equal((pageSource.match(/label=\{t\("原单", "Original"\)\}/g) || []).length, 2);
 });
 
@@ -76,6 +87,54 @@ test("tracking page is lightweight, filterable and task-aware", () => {
   assert.match(pageSource, /syncPollInFlight/);
   assert.match(pageSource, /selectView\("history"\)/);
   assert.match(pageSource, /selectView\("review"\)/);
+});
+
+test("the active view only renders a list returned for that view", () => {
+  assert.ok(/listResult\?\.view === view \? listResult/.test(pageSource), "Render only the visible view");
+  assert.ok(/view: params\.view, items: response\.items/.test(pageSource), "Record the view requested by the response");
+  assert.ok(/params === currentListParams\.current/.test(pageSource), "Ignore delayed replies for an older query");
+  assert.ok(/item=\{detail\?\.id === selectedId \? detail : null\}/.test(pageSource), "Keep approval details with the selected row");
+  assert.ok(/detailSelection\.current === id && sequence === detailRequestSequence\.current/.test(pageSource), "Ignore delayed details from a closed drawer");
+});
+
+test("history shows the workflow outcome without pending tasks", () => {
+  const ast = ts.createSourceFile("MexicoTrackingPage.tsx", pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const names = ["workflowStatus", "workflowStatusLabel", "CurrentNodes", "CurrentApprovers"];
+  const functions = ast.statements.filter((statement) =>
+    ts.isFunctionDeclaration(statement) && names.includes(statement.name?.text));
+  const refusalSet = ast.statements.find((statement) => ts.isVariableStatement(statement)
+    && statement.declarationList.declarations.some((declaration) => declaration.name.getText(ast) === "refusalResults"));
+  assert.ok(refusalSet);
+  const compiled = ts.transpileModule(`
+    const useLanguage = () => ({ t: (zh) => zh });
+    ${refusalSet.getText(ast)}
+    ${functions.map((fn) => fn.getText(ast)).join("\n")}
+    export { workflowStatusLabel, CurrentNodes, CurrentApprovers };
+  `, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } });
+  const exports = {};
+  new Function("require", "exports", compiled.outputText)(createRequire(import.meta.url), exports);
+  const { workflowStatusLabel, CurrentNodes, CurrentApprovers } = exports;
+  for (const [status, result, zh, es] of [
+    ["COMPLETED", "agree", "已完成", "Completada"],
+    ["COMPLETED", "refuse", "已拒绝", "Rechazada"],
+    ["COMPLETED", "reject", "已拒绝", "Rechazada"],
+    [" RUNNING ", " DISAGREED ", "已拒绝", "Rechazada"],
+    ["TERMINATED", "agree", "已终止", "Terminada"],
+  ]) {
+    const item = {
+      workflow_status: status, workflow_result: result,
+      current_nodes: ["Stale node"], current_approvers: ["Stale approver"],
+    };
+    assert.equal(workflowStatusLabel(item, "zh"), zh);
+    assert.equal(workflowStatusLabel(item, "es"), es);
+    assert.equal(CurrentNodes({ item }), null);
+    assert.equal(CurrentApprovers({ item }), null);
+  }
+  const running = { workflow_status: "RUNNING", workflow_result: "agree" };
+  assert.equal(workflowStatusLabel(running, "zh"), "审批中");
+  assert.match(renderToStaticMarkup(CurrentNodes({ item: running })), /待审批节点/);
+  assert.match(renderToStaticMarkup(CurrentApprovers({ item: running })), /待识别待办人/);
+  assert.ok(/running && event\.is_current && <span>/.test(pageSource));
 });
 
 test("tracking refreshes once when approval state commits before attachments finish", () => {

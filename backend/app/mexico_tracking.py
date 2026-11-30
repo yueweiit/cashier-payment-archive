@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, Optional
 from zoneinfo import ZoneInfo
 
+from .dingtalk_approval_links import approval_applink, cached_approval_links
+from .dingtalk_status import DINGTALK_EXPLICIT_REFUSAL_RESULTS
 from .sheet_names import DINGTALK_WORKBENCH_SHEETS, workbench_sheet_name
 
 
@@ -914,6 +916,14 @@ def cache_mexico_discovery_candidates(
                 summary["inserted"] += 1
                 continue
 
+            # Some source snapshots omit the instance or template. Retain known
+            # evidence so a later workflow response cannot replace it by omission.
+            for field in ("process_instance_id", "process_code"):
+                values[field] = values[field] or existing[field]
+            identity_changed = any(
+                existing[field] and existing[field] != values[field] for field in ("process_instance_id", "process_code")
+            )
+            values["workflow_url"] = None if identity_changed or candidate.get("source_conflict") else existing["workflow_url"]
             changed = any(existing[key] != value for key, value in values.items())
             if not changed:
                 conn.execute(
@@ -932,7 +942,7 @@ def cache_mexico_discovery_candidates(
                     request_date = ?, applicant_id = ?, applicant_name = ?,
                     applicant_department = ?, company_name = ?, source_sheet = ?,
                     summary = ?, amount = ?, currency = ?, workflow_status = ?,
-                    workflow_result = ?, source_updated_at = ?, raw_summary_json = ?,
+                    workflow_result = ?, source_updated_at = ?, raw_summary_json = ?, workflow_url = ?,
                     last_synced_at = ?, version = version + 1, updated_at = ?
                 WHERE approval_no = ?
                 """,
@@ -952,6 +962,7 @@ def cache_mexico_workflow_snapshots(
     conn: sqlite3.Connection,
     workflows: list[Dict[str, Any]],
     *,
+    requested_approval_nos: Iterable[str] = (),
     synced_at: Optional[str] = None,
     manage_transaction: bool = True,
 ) -> Dict[str, int]:
@@ -963,6 +974,7 @@ def cache_mexico_workflow_snapshots(
     tracking version or duplicate links/events.
     """
 
+    unavailable = set(requested_approval_nos)
     timestamp = synced_at or _now_iso()
     summary = {
         "workflows_changed": 0,
@@ -985,9 +997,19 @@ def cache_mexico_workflow_snapshots(
                 (approval_no,),
             ).fetchone()
             if tracking is None:
+                unavailable.discard(approval_no)
                 continue
 
-            url_count_key = "workflow_urls_available" if workflow.get("workflow_url") else "workflow_urls_missing"
+            conflicting_identity = any(
+                tracking[key] and tracking[key] != workflow.get(key) for key in ("process_instance_id", "process_code")
+            )
+            if workflow.get("ambiguous_instance_identity") or tracking["source_type"] == "conflict" or conflicting_identity:
+                unavailable.add(approval_no)
+                continue
+
+            unavailable.discard(approval_no)
+            workflow_url = approval_applink(workflow.get("corp_id"), workflow.get("process_instance_id"))
+            url_count_key = "workflow_urls_available" if workflow_url else "workflow_urls_missing"
             summary[url_count_key] += 1
 
             request_ids = [
@@ -1111,13 +1133,14 @@ def cache_mexico_workflow_snapshots(
 
             workflow_values = {
                 "process_instance_id": workflow.get("process_instance_id"),
+                "process_code": workflow.get("process_code"),
                 "workflow_status": str(workflow.get("status") or "").upper(),
                 "workflow_result": str(workflow.get("result") or "").lower(),
                 "current_node_name": workflow.get("current_node_name"),
                 "current_approver_id": workflow.get("current_approver_id"),
                 "current_approver_name": workflow.get("current_approver_name"),
                 "current_node_entered_at": workflow.get("current_node_entered_at"),
-                "workflow_url": workflow.get("workflow_url"),
+                "workflow_url": workflow_url,
                 "linked_request_id": request_ids[0] if request_ids else None,
                 "source_updated_at": workflow.get("updated_at"),
             }
@@ -1128,7 +1151,7 @@ def cache_mexico_workflow_snapshots(
                 conn.execute(
                     """
                     UPDATE mexico_approval_tracking
-                    SET process_instance_id = ?, workflow_status = ?, workflow_result = ?,
+                    SET process_instance_id = ?, process_code = ?, workflow_status = ?, workflow_result = ?,
                         current_node_name = ?, current_approver_id = ?, current_approver_name = ?,
                         current_node_entered_at = ?, workflow_url = ?, linked_request_id = ?,
                         source_updated_at = ?, last_state_synced_at = ?, last_synced_at = ?,
@@ -1137,6 +1160,7 @@ def cache_mexico_workflow_snapshots(
                     """,
                     (
                         workflow_values["process_instance_id"],
+                        workflow_values["process_code"],
                         workflow_values["workflow_status"],
                         workflow_values["workflow_result"],
                         workflow_values["current_node_name"],
@@ -1262,6 +1286,15 @@ def cache_mexico_workflow_snapshots(
                         ),
                     )
                     summary["events_updated"] += 1
+        # A successful lookup can omit a previously cached OA instance. Keep
+        # history and tasks while retiring just the link that can no longer be verified.
+        if unavailable:
+            summary["workflow_urls_missing"] += len(unavailable)
+            summary["workflows_changed"] += conn.executemany(
+                "UPDATE mexico_approval_tracking SET workflow_url = NULL, version = version + 1, updated_at = ? "
+                "WHERE approval_no = ? AND workflow_url IS NOT NULL",
+                [(timestamp, number) for number in unavailable],
+            ).rowcount
         if manage_transaction:
             conn.commit()
     except Exception:
@@ -1886,20 +1919,15 @@ def _parse_datetime(value: Any) -> Optional[datetime]:
 
 def _mexico_tracking_view_clause(view: str) -> tuple[str, list[Any]]:
     normalized = str(view or "pending").strip().lower()
-    if normalized == "pending":
-        return (
-            "resolved_region = 'mexico' AND region_review_status = 'resolved' "
-            "AND UPPER(COALESCE(workflow_status, '')) = 'RUNNING' "
-            "AND LOWER(COALESCE(workflow_result, '')) NOT IN ('refuse', 'rejected')",
-            [],
+    if normalized in {"pending", "history"}:
+        refusals = sorted(DINGTALK_EXPLICIT_REFUSAL_RESULTS)
+        placeholders = ", ".join("?" for _ in refusals)
+        pending = (
+            "(UPPER(TRIM(COALESCE(workflow_status, ''))) = 'RUNNING' "
+            f"AND LOWER(TRIM(COALESCE(workflow_result, ''))) NOT IN ({placeholders}))"
         )
-    if normalized == "history":
-        return (
-            "resolved_region = 'mexico' AND region_review_status = 'resolved' "
-            "AND (UPPER(COALESCE(workflow_status, '')) <> 'RUNNING' "
-            "OR LOWER(COALESCE(workflow_result, '')) IN ('refuse', 'rejected'))",
-            [],
-        )
+        state = pending if normalized == "pending" else "NOT " + pending
+        return f"resolved_region = 'mexico' AND region_review_status = 'resolved' AND {state}", refusals
     if normalized == "review":
         return (
             "(resolved_region = 'review' OR region_review_status = 'pending')",
@@ -2020,6 +2048,9 @@ def _mexico_tracking_public(
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     payload = dict(row)
+    payload["workflow_url"], payload["workflow_desktop_url"] = cached_approval_links(
+        payload.get("workflow_url"), payload.get("process_instance_id"),
+    )
     company = str(payload.get("company_name") or "").strip()
     source_sheet = str(payload.get("source_sheet") or "").strip()
     group = workbench_sheet_name(source_sheet)
@@ -2037,7 +2068,9 @@ def _mexico_tracking_public(
     )
     if (
         str(payload.get("resolved_region") or "") == "mexico"
-        and str(payload.get("workflow_status") or "").upper() == "RUNNING"
+        and payload.get("region_review_status") == "resolved"
+        and str(payload.get("workflow_status") or "").strip().upper() == "RUNNING"
+        and str(payload.get("workflow_result") or "").strip().lower() not in DINGTALK_EXPLICIT_REFUSAL_RESULTS
     ):
         payload["reminder"] = build_bilingual_reminder(
             approval_no=str(payload.get("approval_no") or ""),
@@ -2149,7 +2182,7 @@ def list_mexico_tracking(
     settings = get_mexico_tracking_settings(conn)
     rows = conn.execute(
         f"""
-        SELECT id, approval_no, source_type, resolved_region,
+        SELECT id, approval_no, process_instance_id, source_type, resolved_region,
                region_resolution_source, region_review_status,
                region_conflict_reason, request_date, applicant_name,
                applicant_department, company_name, source_sheet, summary,

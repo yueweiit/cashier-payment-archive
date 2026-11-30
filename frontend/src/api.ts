@@ -85,6 +85,7 @@ export type MexicoTrackingItem = {
   current_nodes: string[];
   current_node_entered_at?: string | null;
   workflow_url?: string | null;
+  workflow_desktop_url?: string | null;
   last_state_synced_at?: string | null;
   last_attachment_synced_at?: string | null;
   last_synced_at?: string | null;

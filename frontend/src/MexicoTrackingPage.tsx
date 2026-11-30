@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
@@ -95,15 +95,25 @@ const emptyFilters: Filters = {
 };
 
 const terminalSyncStates = new Set(["completed", "failed", "interrupted"]);
+const refusalResults = new Set(["refuse", "refused", "reject", "rejected", "disagree", "disagreed"]);
 
-function workflowStatusLabel(status: string | null | undefined, language: "zh" | "es") {
+function workflowStatus(item: MexicoTrackingItem) {
+  const status = (item.workflow_status || "").trim().toUpperCase();
+  const result = (item.workflow_result || "").trim().toLowerCase();
+  return status !== "TERMINATED" && refusalResults.has(result)
+    ? "REJECTED"
+    : status;
+}
+
+function workflowStatusLabel(item: MexicoTrackingItem, language: "zh" | "es") {
   const labels: Record<string, [string, string]> = {
     RUNNING: ["审批中", "En aprobación"],
     COMPLETED: ["已完成", "Completada"],
+    REJECTED: ["已拒绝", "Rechazada"],
     TERMINATED: ["已终止", "Terminada"],
   };
-  const value = labels[String(status || "").toUpperCase()];
-  return value ? (language === "es" ? value[1] : value[0]) : status || "—";
+  const value = labels[workflowStatus(item)];
+  return value ? (language === "es" ? value[1] : value[0]) : item.workflow_status || "—";
 }
 
 function warningLabel(level: MexicoWarningLevel, language: "zh" | "es") {
@@ -119,6 +129,7 @@ function formatReminder(item: MexicoTrackingItem, language: "zh" | "es") {
 
 function CurrentApprovers({ item }: { item: MexicoTrackingItem }) {
   const { t } = useLanguage();
+  if (workflowStatus(item) !== "RUNNING") return null;
   return (
     <div className="mexico-approver-list">
       {item.current_approvers?.length
@@ -130,6 +141,7 @@ function CurrentApprovers({ item }: { item: MexicoTrackingItem }) {
 
 function CurrentNodes({ item }: { item: MexicoTrackingItem }) {
   const { t } = useLanguage();
+  if (workflowStatus(item) !== "RUNNING") return null;
   return (
     <div className="mexico-node-list">
       {item.current_nodes?.length
@@ -146,7 +158,12 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   const [filters, setFilters] = useState<Filters>(emptyFilters);
   const [appliedFilters, setAppliedFilters] = useState<Filters>(emptyFilters);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [items, setItems] = useState<MexicoTrackingItem[]>([]);
+  const [listResult, setListResult] = useState<{
+    view: MexicoTrackingView;
+    items: MexicoTrackingItem[];
+    pages: number;
+    total: number;
+  } | null>(null);
   const [summary, setSummary] = useState<MexicoTrackingSummary>(emptySummary);
   const [options, setOptions] = useState<MexicoTrackingFilterOptions>(emptyOptions);
   const [settings, setSettings] = useState<MexicoTrackingSettings | null>(null);
@@ -154,8 +171,6 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   const [approverStatsLoading, setApproverStatsLoading] = useState(true);
   const [approverStatsError, setApproverStatsError] = useState("");
   const [page, setPage] = useState(1);
-  const [pages, setPages] = useState(1);
-  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -164,13 +179,18 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   const [syncRun, setSyncRun] = useState<MexicoSyncRun | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const requestSequence = useRef(0);
+  const detailSelection = useRef<number | null>(null);
+  const detailRequestSequence = useRef(0);
   const autoSyncStarted = useRef(false);
   const syncPollInFlight = useRef(false);
   const lastRefreshedStateCommit = useRef<string | null>(null);
 
   const canAdmin = user.role === "admin";
+  const historyView = view === "history";
+  const visibleList = listResult?.view === view ? listResult : null;
+  const { items = [], pages = 1, total = 0 } = visibleList ?? {};
 
-  const listParams = useMemo<MexicoTrackingListParams>(() => ({
+  const listParams = useMemo(() => ({
     view,
     page,
     page_size: 50,
@@ -183,26 +203,30 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
     warning: appliedFilters.warning,
     request_date_from: appliedFilters.requestDateFrom,
     request_date_to: appliedFilters.requestDateTo,
-  }), [view, page, appliedFilters]);
+  } satisfies MexicoTrackingListParams), [view, page, appliedFilters]);
+
+  const currentListParams = useRef(listParams);
+  useLayoutEffect(() => {
+    currentListParams.current = listParams;
+  }, [listParams]);
 
   const loadList = useCallback(async () => {
+    const params = currentListParams.current;
     const sequence = ++requestSequence.current;
+    const stillCurrent = () => sequence === requestSequence.current && params === currentListParams.current;
     setLoading(true);
     setError("");
     try {
-      const response = await api.mexicoTrackingList(listParams);
-      if (sequence !== requestSequence.current) return;
-      setItems(response.items);
-      setTotal(response.total);
-      setPages(response.pages);
+      const response = await api.mexicoTrackingList(params);
+      if (!stillCurrent()) return;
+      setListResult({ view: params.view, items: response.items, pages: response.pages, total: response.total });
       if (response.page > response.pages) setPage(response.pages);
     } catch (reason) {
-      if (sequence !== requestSequence.current) return;
-      setError((reason as Error).message);
+      if (stillCurrent()) setError((reason as Error).message);
     } finally {
-      if (sequence === requestSequence.current) setLoading(false);
+      if (stillCurrent()) setLoading(false);
     }
-  }, [listParams]);
+  }, []);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -236,26 +260,39 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
     await Promise.all([loadList(), loadOverview(), loadApproverStats()]);
   }, [loadApproverStats, loadList, loadOverview]);
 
+  const selectDetail = useCallback((id: number | null) => {
+    detailSelection.current = id;
+    detailRequestSequence.current += 1;
+    setSelectedId(id);
+    setDetail(null);
+    setDetailLoading(id !== null);
+  }, []);
+
   const reloadDetail = useCallback(async (id: number, closeOnError = false) => {
+    if (detailSelection.current !== id) return;
+    const sequence = ++detailRequestSequence.current;
+    const stillCurrent = () => detailSelection.current === id && sequence === detailRequestSequence.current;
     setDetailLoading(true);
     try {
       const response = await api.mexicoTrackingDetail(id);
-      setDetail(response.item);
+      if (stillCurrent()) setDetail(response.item);
     } catch (reason) {
+      if (!stillCurrent()) return;
       setMessage((reason as Error).message);
-      if (closeOnError) setSelectedId(null);
+      if (closeOnError) selectDetail(null);
     } finally {
-      setDetailLoading(false);
+      if (stillCurrent()) setDetailLoading(false);
     }
-  }, [setMessage]);
+  }, [selectDetail, setMessage]);
 
   const reloadSelectedDetail = useCallback(async () => {
-    if (selectedId !== null) await reloadDetail(selectedId);
-  }, [reloadDetail, selectedId]);
+    const id = detailSelection.current;
+    if (id !== null) await reloadDetail(id);
+  }, [reloadDetail]);
 
   useEffect(() => {
     loadList();
-  }, [loadList]);
+  }, [loadList, listParams]);
 
   useEffect(() => {
     loadOverview();
@@ -298,7 +335,7 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
         if (stateCommit && stateCommit !== lastRefreshedStateCommit.current) {
           lastRefreshedStateCommit.current = stateCommit;
           await refreshAll();
-          if (selectedId !== null) await reloadDetail(selectedId);
+          await reloadSelectedDetail();
           setMessage(t(
             "审批状态已更新，附件正在后台处理",
             "El estado ya está actualizado; los archivos continúan en segundo plano",
@@ -320,18 +357,21 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
       window.clearInterval(timer);
       syncPollInFlight.current = false;
     };
-  }, [syncRun?.id, syncRun?.status, refreshAll, reloadDetail, selectedId, setMessage, t]);
+  }, [syncRun?.id, syncRun?.status, refreshAll, reloadSelectedDetail, setMessage, t]);
 
   async function openDetail(id: number) {
-    setSelectedId(id);
-    setDetail(null);
+    selectDetail(id);
     await reloadDetail(id, true);
   }
 
   function changeView(next: MexicoTrackingView) {
+    if (next !== view) {
+      setLoading(true);
+      setError("");
+    }
     setView(next);
     setPage(1);
-    setSelectedId(null);
+    selectDetail(null);
   }
 
   function selectView(next: MexicoTrackingView) {
@@ -560,14 +600,16 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
       {error && <div className="mexico-error" role="alert">{error}<button onClick={loadList}>{t("重试", "Reintentar")}</button></div>}
       <div className={`mexico-table-wrap ${loading ? "loading" : ""}`}>
         {loading && <div className="mexico-loading"><LoaderCircle className="spin" />{t("加载中", "Cargando")}</div>}
-        {!loading && !items.length && <div className="mexico-empty"><CheckCircle2 /><strong>{t("当前没有符合条件的审批", "No hay solicitudes que coincidan")}</strong><span>{t("可以调整筛选条件，或同步最新钉钉流程。", "Ajuste los filtros o sincronice DingTalk.")}</span></div>}
+        {!loading && !error && !items.length && <div className="mexico-empty"><CheckCircle2 /><strong>{t("当前没有符合条件的审批", "No hay solicitudes que coincidan")}</strong><span>{t("可以调整筛选条件，或同步最新钉钉流程。", "Ajuste los filtros o sincronice DingTalk.")}</span></div>}
         {items.length > 0 && (
           <>
             <table className="mexico-tracking-table">
-              <thead><tr><th>{t("预警", "Alerta")}</th><th>{t("审批单", "Solicitud")}</th><th>{t("申请信息", "Solicitante y empresa")}</th><th>{t("摘要", "Concepto")}</th><th>{t("当前待办", "Tarea actual")}</th><th>{t("停留 / 操作", "Tiempo / Acciones")}</th></tr></thead>
+              <thead><tr><th>{historyView ? t("流程状态", "Estado del flujo") : t("预警", "Alerta")}</th><th>{t("审批单", "Solicitud")}</th><th>{t("申请信息", "Solicitante y empresa")}</th><th>{t("摘要", "Concepto")}</th><th>{historyView ? t("操作", "Acciones") : t("当前待办", "Tarea actual")}</th>{!historyView && <th>{t("停留 / 操作", "Tiempo / Acciones")}</th>}</tr></thead>
               <tbody>{items.map((item) => (
-                <tr key={item.id} className={`mexico-row warning-${item.warning_level}`} onDoubleClick={() => openDetail(item.id)}>
-                  <td><span className={`mexico-warning-chip ${item.warning_level}`}>{warningLabel(item.warning_level, language)}</span></td>
+                <tr key={item.id} className={`mexico-row${historyView ? "" : ` warning-${item.warning_level}`}`} onDoubleClick={() => openDetail(item.id)}>
+                  <td>{historyView
+                    ? workflowStatusLabel(item, language)
+                    : <span className={`mexico-warning-chip ${item.warning_level}`}>{warningLabel(item.warning_level, language)}</span>}</td>
                   <td><button className="link-button" onClick={() => openDetail(item.id)}>{item.approval_no}</button><small>{mexicoSourceLabel(item.source_type, language)} · {item.request_date || "—"}</small></td>
                   <td className="mexico-request-cell">
                     <strong title={item.applicant_name || "—"}>{item.applicant_name || "—"}</strong>
@@ -575,18 +617,30 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
                     {item.applicant_department && <small title={item.applicant_department}>{item.applicant_department}</small>}
                   </td>
                   <td className="mexico-summary-cell"><span className="mexico-summary-clamp" title={item.summary || "—"}>{item.summary || "—"}</span><small>{formatOriginalMoney(item.amount, item.currency, language)}</small></td>
-                  <td className="mexico-current-task-cell"><CurrentNodes item={item} /><CurrentApprovers item={item} /><small>{workflowStatusLabel(item.workflow_status, language)}</small></td>
-                  <td className="mexico-duration-actions"><div><strong>{item.age_days} {t("天", "días")}</strong><small>{compactDateTime(item.current_node_entered_at, language)}</small></div><div className="mexico-row-actions"><button onClick={() => openDetail(item.id)}>{t("查看", "Ver")}</button><MexicoOriginalLink workflowUrl={item.workflow_url} label={t("原单", "Original")} />{item.reminder && <button title={t("复制双语提醒", "Copiar recordatorio bilingüe")} onClick={() => copyReminder(item)}><ClipboardCopy size={15} /></button>}</div></td>
+                  {!historyView && <td className="mexico-current-task-cell"><CurrentNodes item={item} /><CurrentApprovers item={item} /><small>{workflowStatusLabel(item, language)}</small></td>}
+                  <td className="mexico-duration-actions">
+                    {!historyView && <div className="mexico-node-age"><strong>{item.age_days} {t("天", "días")}</strong><small>{compactDateTime(item.current_node_entered_at, language)}</small></div>}
+                    <div className="mexico-row-actions"><button onClick={() => openDetail(item.id)}>{t("查看", "Ver")}</button><MexicoOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("原单", "Original")} />{!historyView && item.reminder && <button title={t("复制双语提醒", "Copiar recordatorio bilingüe")} onClick={() => copyReminder(item)}><ClipboardCopy size={15} /></button>}</div>
+                  </td>
                 </tr>
               ))}</tbody>
             </table>
             <div className="mexico-card-list">{items.map((item) => (
-              <article key={item.id} className={`mexico-tracking-card warning-${item.warning_level}`} onClick={() => openDetail(item.id)}>
-                <header><span className={`mexico-warning-chip ${item.warning_level}`}>{warningLabel(item.warning_level, language)}</span><strong>{item.age_days} {t("天", "días")}</strong></header>
+              <article key={item.id} className={`mexico-tracking-card${historyView ? "" : ` warning-${item.warning_level}`}`} onClick={() => openDetail(item.id)}>
+                <header>{historyView
+                  ? <strong>{workflowStatusLabel(item, language)}</strong>
+                  : <><span className={`mexico-warning-chip ${item.warning_level}`}>{warningLabel(item.warning_level, language)}</span><strong>{item.age_days} {t("天", "días")}</strong></>}</header>
                 <h3>{item.summary || item.approval_no}</h3>
                 <p>{mexicoCompanyLabel(item)}</p>
-                <dl><div><dt>{t("申请人", "Solicitante")}</dt><dd>{item.applicant_name || "—"}</dd></div><div><dt>{t("当前节点", "Etapa")}</dt><dd><CurrentNodes item={item} /></dd></div><div><dt>{t("当前审批人", "Aprobador")}</dt><dd><CurrentApprovers item={item} /></dd></div><div><dt>{t("金额", "Importe")}</dt><dd>{formatOriginalMoney(item.amount, item.currency, language)}</dd></div></dl>
-                <footer><span>{item.approval_no}</span><div>{item.reminder && <button onClick={(event) => { event.stopPropagation(); copyReminder(item); }}><ClipboardCopy size={15} />{t("提醒", "Recordar")}</button>}<MexicoOriginalLink workflowUrl={item.workflow_url} label={t("原单", "Original")} /><button>{t("查看", "Ver")}</button></div></footer>
+                <dl>
+                  <div><dt>{t("申请人", "Solicitante")}</dt><dd>{item.applicant_name || "—"}</dd></div>
+                  {!historyView && <>
+                    <div><dt>{t("当前节点", "Etapa")}</dt><dd><CurrentNodes item={item} /></dd></div>
+                    <div><dt>{t("当前审批人", "Aprobador")}</dt><dd><CurrentApprovers item={item} /></dd></div>
+                  </>}
+                  <div><dt>{t("金额", "Importe")}</dt><dd>{formatOriginalMoney(item.amount, item.currency, language)}</dd></div>
+                </dl>
+                <footer><span>{item.approval_no}</span><div>{!historyView && item.reminder && <button onClick={(event) => { event.stopPropagation(); copyReminder(item); }}><ClipboardCopy size={15} />{t("提醒", "Recordar")}</button>}<MexicoOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("原单", "Original")} /><button>{t("查看", "Ver")}</button></div></footer>
               </article>
             ))}</div>
           </>
@@ -598,15 +652,16 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
 
       {selectedId !== null && (
         <MexicoDetailDrawer
-          item={detail}
+          key={selectedId}
+          item={detail?.id === selectedId ? detail : null}
           loading={detailLoading}
           canAdmin={canAdmin}
           language={language}
-          onClose={() => { setSelectedId(null); setDetail(null); }}
+          onClose={() => selectDetail(null)}
           onCopy={() => detail && copyReminder(detail)}
           onReload={reloadSelectedDetail}
           onResolved={async (resolved) => {
-            setDetail((current) => current ? { ...current, ...resolved } : current);
+            setDetail((current) => current?.id === resolved.id ? { ...current, ...resolved } : current);
             await refreshAll();
           }}
           setMessage={setMessage}
@@ -620,9 +675,25 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   );
 }
 
-function MexicoOriginalLink({ workflowUrl, label }: { workflowUrl?: string | null; label: string }) {
-  if (!workflowUrl) return null;
-  return <a className="mexico-original-link" href={workflowUrl} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}><ExternalLink size={15} />{label}</a>;
+function MexicoOriginalLink({ workflowUrl, desktopUrl, label, className = "mexico-original-link" }: {
+  workflowUrl?: string | null;
+  desktopUrl?: string | null;
+  label: string;
+  className?: string;
+}) {
+  const mobile = typeof navigator !== "undefined" && (
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+  const opensClient = !mobile && Boolean(desktopUrl);
+  const href = opensClient ? desktopUrl : workflowUrl;
+  if (!href) return null;
+  return (
+    <a className={className} href={href} target={opensClient ? undefined : "_blank"} rel="noopener noreferrer"
+      onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
+      <ExternalLink size={15} />{label}
+    </a>
+  );
 }
 
 function MexicoDetailDrawer({
@@ -651,6 +722,7 @@ function MexicoDetailDrawer({
   const [attachmentRun, setAttachmentRun] = useState<MexicoSyncRun | null>(null);
   const [attachmentStarting, setAttachmentStarting] = useState(false);
   const attachmentPollInFlight = useRef(false);
+  const running = item && workflowStatus(item) === "RUNNING";
 
   const attachmentStatusText = item?.attachment_status.complete
     ? t("附件已完成", "Archivos completos")
@@ -727,16 +799,23 @@ function MexicoDetailDrawer({
         {item && (
           <div className="mexico-detail-content">
             <section className="mexico-detail-overview">
-              <div><span>{t("钉钉单号", "N.º DingTalk")}</span><strong>{item.approval_no}</strong></div><div><span>{t("状态", "Estado")}</span><strong>{workflowStatusLabel(item.workflow_status, language)}</strong></div><div><span>{t("当前节点", "Etapa actual")}</span><CurrentNodes item={item} /></div><div><span>{t("当前审批人", "Aprobador actual")}</span><CurrentApprovers item={item} /></div><div><span>{t("停留时长", "Tiempo en etapa")}</span><strong>{item.age_days} {t("天", "días")}</strong></div><div><span>{t("金额", "Importe")}</span><strong>{formatOriginalMoney(item.amount, item.currency, language)}</strong></div>
+              <div><span>{t("钉钉单号", "N.º DingTalk")}</span><strong>{item.approval_no}</strong></div>
+              <div><span>{t("状态", "Estado")}</span><strong>{workflowStatusLabel(item, language)}</strong></div>
+              {running && <>
+                <div><span>{t("当前节点", "Etapa actual")}</span><CurrentNodes item={item} /></div>
+                <div><span>{t("当前审批人", "Aprobador actual")}</span><CurrentApprovers item={item} /></div>
+                <div><span>{t("停留时长", "Tiempo en etapa")}</span><strong>{item.age_days} {t("天", "días")}</strong></div>
+              </>}
+              <div><span>{t("金额", "Importe")}</span><strong>{formatOriginalMoney(item.amount, item.currency, language)}</strong></div>
             </section>
-            {item.reminder && <section className="mexico-reminder-box"><div><strong>{t("双语催办提醒", "Recordatorio bilingüe")}</strong><span>{t("复制后可直接发给流程负责人", "Listo para enviar al responsable")}</span></div><button onClick={onCopy}><ClipboardCopy size={16} />{t("复制双语提醒", "Copiar recordatorio bilingüe")}</button></section>}
+            {running && item.reminder && <section className="mexico-reminder-box"><div><strong>{t("双语催办提醒", "Recordatorio bilingüe")}</strong><span>{t("复制后可直接发给流程负责人", "Listo para enviar al responsable")}</span></div><button onClick={onCopy}><ClipboardCopy size={16} />{t("复制双语提醒", "Copiar recordatorio bilingüe")}</button></section>}
             {canAdmin && item.region_review_status === "pending" && <section className="mexico-region-review"><AlertTriangle /><div><strong>{t("执行地区待核对", "Región por revisar")}</strong><p>{item.region_conflict_reason || t("来源信息存在冲突，请人工确认。", "La información de origen es inconsistente.")}</p></div><div><button disabled={resolving} onClick={() => resolveRegion("china")}>{t("归为中国", "Asignar a China")}</button><button className="primary" disabled={resolving} onClick={() => resolveRegion("mexico")}>{t("归为墨西哥", "Asignar a México")}</button></div></section>}
             <section className="mexico-detail-meta">
               <h3>{t("申请信息", "Información de solicitud")}</h3>
               <dl><div><dt>{t("子公司", "Empresa")}</dt><dd>{mexicoCompanyLabel(item)}</dd></div><div><dt>{t("申请人", "Solicitante")}</dt><dd>{item.applicant_name || "—"}</dd></div><div><dt>{t("部门", "Departamento")}</dt><dd>{item.applicant_department || "—"}</dd></div><div><dt>{t("来源", "Origen")}</dt><dd>{mexicoSourceLabel(item.source_type, language)}</dd></div><div><dt>{t("申请日期", "Fecha de solicitud")}</dt><dd>{item.request_date || "—"}</dd></div><div><dt>{t("最近同步", "Última sincronización")}</dt><dd>{compactDateTime(item.last_synced_at, language)}</dd></div></dl>
-              {item.workflow_url && <a className="mexico-workflow-link" href={item.workflow_url} target="_blank" rel="noreferrer"><ExternalLink size={15} />{t("在钉钉中查看流程", "Ver flujo en DingTalk")}</a>}
+              <MexicoOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("在钉钉中查看流程", "Ver flujo en DingTalk")} className="mexico-workflow-link" />
             </section>
-            <section className="mexico-timeline-section"><h3>{t("审批时间线", "Línea de aprobación")} <span>{item.events.length}</span></h3>{!item.events.length ? <div className="mexico-inline-empty">{t("尚未同步到流程节点", "Todavía no hay etapas sincronizadas")}</div> : <ol className="mexico-timeline">{item.events.map((event) => <li key={event.event_key || event.id} className={event.is_current ? "current" : ""}><i /><div className="mexico-timeline-card"><header><div><strong>{event.node_name || event.event_type || t("流程事件", "Evento")}</strong>{event.is_current && <span>{t("当前节点", "Actual")}</span>}</div><time>{compactDateTime(event.event_time, language)}</time></header><p className="mexico-event-operator"><UserRound size={14} />{event.operator_name || "—"}{event.result && ` · ${event.result}`}</p>{event.remark && <blockquote>{event.remark}</blockquote>}{((event.images?.length || 0) + (event.attachments?.length || 0)) > 0 && <small><Paperclip size={13} />{t("流程包含附件", "El evento contiene archivos")} {event.images?.length || 0} + {event.attachments?.length || 0}</small>}</div></li>)}</ol>}</section>
+            <section className="mexico-timeline-section"><h3>{t("审批时间线", "Línea de aprobación")} <span>{item.events.length}</span></h3>{!item.events.length ? <div className="mexico-inline-empty">{t("尚未同步到流程节点", "Todavía no hay etapas sincronizadas")}</div> : <ol className="mexico-timeline">{item.events.map((event) => <li key={event.event_key || event.id} className={running && event.is_current ? "current" : ""}><i /><div className="mexico-timeline-card"><header><div><strong>{event.node_name || event.event_type || t("流程事件", "Evento")}</strong>{running && event.is_current && <span>{t("当前节点", "Actual")}</span>}</div><time>{compactDateTime(event.event_time, language)}</time></header><p className="mexico-event-operator"><UserRound size={14} />{event.operator_name || "—"}{event.result && ` · ${event.result}`}</p>{event.remark && <blockquote>{event.remark}</blockquote>}{((event.images?.length || 0) + (event.attachments?.length || 0)) > 0 && <small><Paperclip size={13} />{t("流程包含附件", "El evento contiene archivos")} {event.images?.length || 0} + {event.attachments?.length || 0}</small>}</div></li>)}</ol>}</section>
             <section className="mexico-attachments-section"><header><h3>{t("流程附件", "Archivos del flujo")} <span>{item.attachments.length}</span></h3><div className="mexico-attachment-actions"><small>{attachmentStatusText}</small><button disabled={attachmentStarting} onClick={startAttachments}>{attachmentStarting ? <LoaderCircle className="spin" size={15} /> : <Paperclip size={15} />}{t("加载此单附件", "Cargar archivos de esta solicitud")}</button></div></header>{!item.attachments.length ? <div className="mexico-inline-empty">{t("暂无已同步附件", "No hay archivos sincronizados")}</div> : <div className="mexico-attachment-list">{item.attachments.map((attachment) => attachment.content_url ? <a key={attachment.id} href={attachment.content_url} target="_blank" rel="noreferrer"><FileText /><span><strong>{attachment.file_name}</strong><small>{attachment.mime_type || attachment.status}</small></span><ExternalLink /></a> : <div key={attachment.id} className="disabled"><FileText /><span><strong>{attachment.file_name}</strong><small>{attachment.last_error || attachment.status}</small></span></div>)}</div>}</section>
             {item.linked_requests.length > 0 && <section className="mexico-linked-section"><h3>{t("关联请款", "Solicitudes relacionadas")} <span>{item.linked_requests.length}</span></h3>{item.linked_requests.map((request) => <div key={request.id}><span>{request.batch_name}</span><strong>{request.summary || request.dingding_id}</strong><small>{formatOriginalMoney(request.amount, request.currency, language)}</small></div>)}</section>}
           </div>
