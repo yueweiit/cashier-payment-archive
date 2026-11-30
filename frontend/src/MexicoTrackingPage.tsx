@@ -100,7 +100,7 @@ const refusalResults = new Set(["refuse", "refused", "reject", "rejected", "disa
 function workflowStatus(item: MexicoTrackingItem) {
   const status = (item.workflow_status || "").trim().toUpperCase();
   const result = (item.workflow_result || "").trim().toLowerCase();
-  return status !== "TERMINATED" && refusalResults.has(result)
+  return status !== "TERMINATED" && status !== "DELETED" && refusalResults.has(result)
     ? "REJECTED"
     : status;
 }
@@ -111,6 +111,7 @@ function workflowStatusLabel(item: MexicoTrackingItem, language: "zh" | "es") {
     COMPLETED: ["已完成", "Completada"],
     REJECTED: ["已拒绝", "Rechazada"],
     TERMINATED: ["已终止", "Terminada"],
+    DELETED: ["钉钉已删除", "Eliminada en DingTalk"],
   };
   const value = labels[workflowStatus(item)];
   return value ? (language === "es" ? value[1] : value[0]) : item.workflow_status || "—";

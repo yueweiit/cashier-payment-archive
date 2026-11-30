@@ -7582,7 +7582,7 @@ def _run_mexico_tracking_sync(run_id: str, user: Dict[str, Any]) -> None:
             )
 
         workflow_started = perf_counter()
-        workflows = fetch_dingtalk_workflows(workflow_approval_nos)
+        workflows = fetch_dingtalk_workflows(workflow_approval_nos, include_deleted=True)
         timings["workflow_seconds"] = round(perf_counter() - workflow_started, 3)
 
         with connect() as conn:

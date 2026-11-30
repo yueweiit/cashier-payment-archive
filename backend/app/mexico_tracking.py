@@ -920,6 +920,9 @@ def cache_mexico_discovery_candidates(
             # evidence so a later workflow response cannot replace it by omission.
             for field in ("process_instance_id", "process_code"):
                 values[field] = values[field] or existing[field]
+            if existing["workflow_status"] == "DELETED":
+                for field in ("process_instance_id", "process_code", "workflow_status", "workflow_result", "source_updated_at"):
+                    values[field] = existing[field]
             identity_changed = any(
                 existing[field] and existing[field] != values[field] for field in ("process_instance_id", "process_code")
             )
@@ -1008,6 +1011,33 @@ def cache_mexico_workflow_snapshots(
                 continue
 
             unavailable.discard(approval_no)
+            if tracking["workflow_status"] == "DELETED":
+                summary["workflow_urls_missing"] += 1
+                continue
+            if str(workflow.get("status") or "").strip().upper() == "DELETED":
+                # Preserve historical tasks for participant access. They are no
+                # longer exposed as current tasks or counted as pending.
+                conn.execute(
+                    """
+                    UPDATE mexico_approval_tracking
+                    SET workflow_status = 'DELETED', workflow_url = NULL,
+                        process_instance_id = ?, process_code = ?,
+                        source_updated_at = COALESCE(?, source_updated_at),
+                        last_state_synced_at = ?, last_synced_at = ?,
+                        version = version + 1, updated_at = ?
+                    WHERE approval_no = ?
+                    """,
+                    (workflow.get("process_instance_id"), workflow.get("process_code"),
+                     workflow.get("updated_at"), timestamp, timestamp, timestamp, approval_no),
+                )
+                summary["workflows_changed"] += 1
+                summary["workflow_urls_missing"] += 1
+                summary["events_updated"] += conn.execute(
+                    "UPDATE mexico_approval_events SET is_current = 0, updated_at = ? "
+                    "WHERE approval_no = ? AND is_current = 1",
+                    (timestamp, approval_no),
+                ).rowcount
+                continue
             workflow_url = approval_applink(workflow.get("corp_id"), workflow.get("process_instance_id"))
             url_count_key = "workflow_urls_available" if workflow_url else "workflow_urls_missing"
             summary[url_count_key] += 1
@@ -2048,6 +2078,10 @@ def _mexico_tracking_public(
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     payload = dict(row)
+    if payload.get("workflow_status") == "DELETED":
+        for field in ("workflow_url", "current_node_name", "current_approver_id",
+                      "current_approver_name", "current_node_entered_at"):
+            payload[field] = None
     payload["workflow_url"], payload["workflow_desktop_url"] = cached_approval_links(
         payload.get("workflow_url"), payload.get("process_instance_id"),
     )
@@ -2126,6 +2160,8 @@ def _attach_mexico_current_tasks(
 ) -> None:
     for payload in payloads:
         tasks = tasks_by_approval.get(str(payload.get("approval_no") or ""), [])
+        if payload.get("workflow_status") == "DELETED":
+            tasks = []
         payload["current_tasks"] = tasks
         payload["current_approvers"] = list(
             dict.fromkeys(

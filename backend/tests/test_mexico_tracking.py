@@ -2211,6 +2211,84 @@ def test_workflow_fetch_keeps_latest_snapshot_but_mexico_suppresses_ambiguous_id
         assert list_mexico_tracking(conn)["items"][0]["workflow_url"] is None
 
 
+def test_mexico_workflow_fetch_recognizes_exact_delete_event_and_archive_tombstone(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from backend.app import external_expenses
+
+    deleted_at = "2026-11-24T07:31:00+00:00"
+    instances = [
+        {"approval_no": approval_no, "corp_id": "dingOrg", "process_instance_id": instance,
+         "status": "RUNNING", "deleted_at": deleted}
+        for approval_no, instance, deleted in (
+            ("MX-EVENT", "process-deleted", None),
+            ("MX-ARCHIVED", "process-archived", deleted_at),
+            ("MX-OTHER", "process-unrelated", None),
+        )
+    ]
+
+    class Source:
+        def execute(self, sql, params):
+            if "ding_approval_instance" in sql:
+                include_deleted = True in params
+                return SimpleNamespace(fetchall=lambda: [
+                    item for item in instances if include_deleted or not item["deleted_at"]
+                ])
+            assert "ding_event_log" in sql and "bpms_instance_change" in sql
+            assert "raw_event->>'ProcessInstanceId'" in sql
+            assert "raw_event->'data'->>'ProcessInstanceId'" in sql
+            return SimpleNamespace(fetchall=lambda: [
+                {"corp_id": "dingOrg", "process_instance_id": "process-deleted", "deleted_at": deleted_at},
+                {"corp_id": "dingOtherOrg", "process_instance_id": "process-unrelated", "deleted_at": deleted_at},
+            ])
+
+    monkeypatch.setattr(external_expenses, "source_database_config", lambda: SimpleNamespace(user_dbname="test"))
+    monkeypatch.setattr(external_expenses, "source_connection", lambda _: nullcontext(Source()))
+    numbers = [item["approval_no"] for item in instances]
+    workflows = external_expenses.fetch_dingtalk_workflows(numbers, include_deleted=True)
+    assert {w["approval_no"]: w["status"] for w in workflows} == {
+        "MX-EVENT": "DELETED", "MX-ARCHIVED": "DELETED", "MX-OTHER": "RUNNING",
+    }
+    assert all(w.get("updated_at") for w in workflows if w["status"] == "DELETED")
+    ordinary = external_expenses.fetch_dingtalk_workflows(numbers)
+    assert {w["approval_no"]: w["status"] for w in ordinary} == {"MX-EVENT": "RUNNING", "MX-OTHER": "RUNNING"}
+
+
+def test_mexico_deleted_workflow_stays_in_history_after_source_events_expire(isolated_db):
+    number = "MX-REMOVED"
+    running = {
+        "approval_no": number, "process_instance_id": "process-888", "process_code": "PROC-PURCHASE",
+        "corp_id": "dingOrg", "status": "RUNNING", "result": "agree",
+        "current_node_name": "Active node", "current_approver_name": "Last Assignee",
+        "current_node_entered_at": "2026-08-24T12:00:00+08:00",
+        "current_tasks": [{"task_key": "assignee-task", "node_name": "Active node", "approver_name": "Last Assignee"}],
+        "events": [{"event_key": "previous-event", "event_type": "PROCESS_CC", "current": True}],
+    }
+    deleted = {**running, "status": "DELETED", "updated_at": "2026-11-24T15:31:00+08:00"}
+    with isolated_db.connect() as conn:
+        _insert_mexico_tracking_row(conn, number)
+        cache_mexico_workflow_snapshots(conn, [running])
+        active = list_mexico_tracking(conn, view="pending", participant_name="Last Assignee")["items"][0]
+        assert active["workflow_desktop_url"] and active["reminder"]
+        cache_mexico_workflow_snapshots(conn, [deleted])
+        assert list_mexico_tracking(conn, view="pending")["total"] == 0
+        assert not summarize_mexico_approvers(conn)
+        history = list_mexico_tracking(conn, view="history", participant_name="Last Assignee")["items"][0]
+        assert history["workflow_status"] == "DELETED"
+        detail = get_mexico_tracking_detail(conn, active["id"], participant_name="Last Assignee")
+        assert not detail["workflow_url"] and not detail["workflow_desktop_url"] and not detail["reminder"]
+        assert not detail["current_tasks"] and not detail["current_approver_name"]
+        assert [(event["event_key"], event["is_current"]) for event in detail["events"]] == [("previous-event", 0)]
+        cache_mexico_discovery_candidates(conn, [{"approval_no": number, "source_type": "purchase",
+            "resolved_region": "mexico", "workflow_status": "RUNNING"}])
+        cache_mexico_workflow_snapshots(conn, [running])
+        assert list_mexico_tracking(conn, view="pending")["total"] == 0
+        final = get_mexico_tracking_detail(conn, active["id"], participant_name="Last Assignee")
+        assert (final["workflow_status"], final["workflow_url"], final["source_updated_at"]) == (
+            "DELETED", None, deleted["updated_at"],
+        )
+
+
 @pytest.mark.parametrize(("instance", "code"), [("wrong-instance", "PROC-KNOWN"), ("process-888", "PROC-WRONG")])
 def test_workflow_identity_mismatch_cannot_replace_discovered_evidence_on_retry(isolated_db, instance, code):
     number = "MX-KNOWN-INSTANCE"

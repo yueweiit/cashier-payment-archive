@@ -1859,7 +1859,9 @@ def _workflow_user_ids(instances: Iterable[Dict[str, Any]]) -> list[str]:
     return sorted(user_ids)
 
 
-def fetch_dingtalk_workflows(approval_nos: Iterable[str]) -> list[Dict[str, Any]]:
+def fetch_dingtalk_workflows(
+    approval_nos: Iterable[str], *, include_deleted: bool = False,
+) -> list[Dict[str, Any]]:
     normalized = sorted({str(value or "").strip() for value in approval_nos if str(value or "").strip()})
     if not normalized:
         return []
@@ -1878,17 +1880,37 @@ def fetch_dingtalk_workflows(approval_nos: Iterable[str]) -> list[Dict[str, Any]
                            title,
                            raw_payload->'operationRecords' AS operation_records,
                            raw_payload->'tasks' AS tasks,
-                           updated_at
+                           updated_at, deleted_at
                     FROM public.ding_approval_instance
-                    WHERE deleted_at IS NULL
+                    WHERE (%s OR deleted_at IS NULL)
                       AND BTRIM(raw_payload->>'businessId') = ANY(%s)
                     ORDER BY BTRIM(raw_payload->>'businessId'),
                              updated_at DESC NULLS LAST,
                              id DESC
                     """,
-                    [chunk],
+                    [include_deleted, chunk],
                 ).fetchall()
             )
+        deletions = {}
+        if include_deleted and instances:
+            instance_ids = sorted({str(row["process_instance_id"]) for row in instances if row["process_instance_id"]})
+            events = conn.execute(
+                """
+                SELECT corp_id, process_instance_id, MAX(received_at) AS deleted_at
+                FROM public.ding_event_log
+                WHERE event_type = 'bpms_instance_change'
+                  AND process_instance_id = ANY(%s)
+                  AND LOWER(COALESCE(raw_event->>'type', raw_event->>'Type',
+                      raw_event->'data'->>'type', raw_event->'data'->>'Type', '')) = 'delete'
+                  AND COALESCE(raw_event->>'processInstanceId', raw_event->>'ProcessInstanceId',
+                      raw_event->'data'->>'processInstanceId', raw_event->'data'->>'ProcessInstanceId') = process_instance_id
+                  AND COALESCE(raw_event->>'corpId', raw_event->>'CorpId',
+                      raw_event->'data'->>'corpId', raw_event->'data'->>'CorpId', corp_id) = corp_id
+                GROUP BY corp_id, process_instance_id
+                """,
+                [instance_ids],
+            ).fetchall()
+            deletions = {(event["corp_id"], event["process_instance_id"]): event["deleted_at"] for event in events}
         user_ids = _workflow_user_ids(instances)
         user_names: Dict[str, str] = {}
         for start in range(0, len(user_ids), 500):
@@ -1929,6 +1951,11 @@ def fetch_dingtalk_workflows(approval_nos: Iterable[str]) -> list[Dict[str, Any]
             ambiguous_numbers.add(approval_no)
     workflows = []
     for approval_no, latest in latest_by_number.items():
+        deleted_at = latest.get("deleted_at") or deletions.get((latest.get("corp_id"), latest.get("process_instance_id")))
+        if include_deleted and deleted_at is not None:
+            # The delete event can survive even when asking DingTalk for the removed
+            # instance fails and the archive still says RUNNING.
+            latest = {**latest, "status": "DELETED", "tasks": [], "updated_at": deleted_at}
         workflow = parse_dingtalk_workflow_instance(latest, user_names)
         if approval_no in ambiguous_numbers:
             workflow["ambiguous_instance_identity"] = True

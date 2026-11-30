@@ -120,6 +120,7 @@ test("history shows the workflow outcome without pending tasks", () => {
     ["COMPLETED", "reject", "已拒绝", "Rechazada"],
     [" RUNNING ", " DISAGREED ", "已拒绝", "Rechazada"],
     ["TERMINATED", "agree", "已终止", "Terminada"],
+    ["DELETED", "refuse", "钉钉已删除", "Eliminada en DingTalk"],
   ]) {
     const item = {
       workflow_status: status, workflow_result: result,
