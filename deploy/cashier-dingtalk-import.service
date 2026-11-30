@@ -1,0 +1,16 @@
+[Unit]
+Description=Import cashier payment requests from DingTalk
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=www
+Group=www
+WorkingDirectory=/www/wwwroot/cashier-payment-archive
+Environment=PYTHONUNBUFFERED=1
+Environment=PAYMENT_ATTACHMENT_STORAGE_DIR=/data/cashier-payment/storage
+EnvironmentFile=/etc/cashier-payment-archive/dingtalk-import.env
+ExecStart=/www/wwwroot/cashier-payment-archive/.venv/bin/python -m backend.app.scheduled_dingtalk_import
+UMask=0027
+NoNewPrivileges=true

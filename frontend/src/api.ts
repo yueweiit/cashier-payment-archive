@@ -296,6 +296,9 @@ export type PaymentRequest = {
   version: number;
   batch_id: number;
   copied_from_request_id?: number;
+  dingtalk_auto_import_day?: string | null;
+  dingtalk_reviewed_at?: string | null;
+  dingtalk_review_pending?: boolean;
   erp_payment_owner?: "deeplinkerp" | null;
   dingding_id?: string;
   applicant?: string | null;
@@ -372,6 +375,29 @@ export type ExternalSourceSnapshot = {
 };
 
 export type ExternalExpenseSourceType = "operation" | "purchase" | "monthly" | "logistics";
+export type DingtalkAutoImportSummary = {
+  target_batch_id: number | null;
+  target_batch_name?: string | null;
+  latest_run: {
+    run_day: string;
+    finished_at: string | null;
+    status: "succeeded" | "failed" | "waiting";
+    imported_count: number;
+    issue_count: number;
+    message?: string | null;
+  } | null;
+  latest_import_day: string | null;
+  open_issue_count: number;
+};
+export type DingtalkAutoImportIssue = {
+  source_type: ExternalExpenseSourceType;
+  source_id: string;
+  approval_no: string | null;
+  application_date: string | null;
+  reason: string;
+  first_seen_day: string;
+  last_seen_day: string;
+};
 export type ExternalExpenseResultFilter = "matched" | "importable" | "duplicates" | "warnings" | "invalid";
 
 export type ExternalExpensePreviewRow = {
@@ -404,6 +430,7 @@ export type ExternalExpensePreviewRow = {
     batch_id: number;
     batch_name: string;
     source_sheet?: string;
+    workbench_sheet?: string;
   } | null;
   importable: boolean;
 };
@@ -984,6 +1011,14 @@ export const api = {
     const query = new URLSearchParams(params);
     return request<{ requests: PaymentRequest[]; totals: { count: number; amount: number; paid_amount: number; pending_amount: number } }>(`/api/batches/${batchId}/requests?${query}`);
   },
+  dingtalkImportSummary: (batchId: number, signal?: AbortSignal) =>
+    request<DingtalkAutoImportSummary>(`/api/batches/${batchId}/dingtalk-auto-import`, { signal }),
+  setDingtalkImportTarget: (batchId: number) =>
+    request<DingtalkAutoImportSummary>(`/api/batches/${batchId}/dingtalk-auto-import/target`, { method: "PUT" }),
+  dingtalkImportIssues: (signal?: AbortSignal) =>
+    request<{ issues: DingtalkAutoImportIssue[] }>("/api/dingtalk-auto-import/issues", { signal }),
+  reviewDingtalkRequest: (batchId: number, requestId: number) =>
+    request<{ reviewed_at: string }>(`/api/batches/${batchId}/requests/${requestId}/dingtalk-review`, { method: "POST" }),
   requestGridPreference: () =>
     request<{ preference: RequestGridPreference }>("/api/me/preferences/request-grid"),
   updateRequestGridPreference: (payload: Pick<RequestGridPreference, "order" | "hidden">) =>

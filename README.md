@@ -72,11 +72,15 @@ npm run dev
 - 将 `.env.example` 复制为 `.env`，填写 PostgreSQL 的 `DB_HOST`、`DB_PORT`、`DB_NAME`、`DB_USER` 和 `DB_PASSWORD`；建议使用只读数据库账号。`DINGTALK_USER_DB_NAME` 指定 `ding_user_snapshot` 所在数据库，默认为 `dingtalk_oa`。
 - 也可通过 `PAYMENT_SOURCE_ENV_FILE` 指定独立配置文件。真实 `.env` 和 `env` 文件已被 Git 忽略，不要将密码提交到仓库。
 - “数据导入与同步”中的“钉钉流程同步”会先按日期、来源、钉钉单号和申请人预览，再把勾选项导入当前草稿批次。
+- 「钉钉自动导入」每天北京时间 08:15 开始检查四类来源的上游同步记录。来源尚在更新时每 20 分钟再检查一次。11:55 只导入已就绪的来源，未就绪的来源显示在运行结果中，下一次同步会回查漏单。每天最多写入一次。
+- 财务可在工作台指定当前周草稿，系统会跟随已生效的唯一结转批次。自动导入沿用钉钉单号全局去重和公司归组。需要确认收款信息、归属或关联审批的单据留在「待处理异常」，可打开现有查单窗口补拉。
+- 「最近一批新增」按本批次最后一次有新增的自动导入日筛选。「待财务核对」保留未确认的新单，跨周结转沿用该状态。财务可在请款详情标为已核对，再通过付款记录登记实际付款。
+- 安装 [定时器](deploy/cashier-dingtalk-import.timer) 和 [服务](deploy/cashier-dingtalk-import.service) 时，将 [配置模板](deploy/dingtalk-import.env.example) 安装到 `/etc/cashier-payment-archive/dingtalk-import.env`。模板列出运营、采购和 OA 上游完成标记所需的模板和组织。上线前可用 `python -m backend.app.scheduled_dingtalk_import --dry-run` 使用对应配置预览当次结果。
 - 申请人姓名优先从 `dingtalk_oa.public.ding_user_snapshot` 按用户 ID 获取，未命中时从审批标题解析；新导入记录按申请部门分 Sheet。
 - “钉钉状态同步”会刷新申请人、部门、审批状态和流程评论。打开草稿批次时，五分钟内只后台同步一次。普通筛选和切换 Sheet 读取本地数据。
 - “预计支付账户”优先采用钉钉的“预计支付账户 / Cuenta de pago prevista”；未填写时按“服务主体 / Sujeto de servicio”生成公司账户默认值。当前默认映射为悦为智能、凌翔、星铭、拉丁购和 YW MOLDES 五个公司账户，无法识别的主体保持为空并提示人工填写。
 - 预计支付账户的来源由系统内部记录。网页或 Excel 的人工填写结果不会被后续钉钉同步覆盖；人工清空后，下一次同步可以重新采用钉钉明确值或服务主体默认值。
-- `DINGTALK_AUTO_PAYMENT_MODE=preview` 仅标记可信财务“已支付”候选；核对无误后改为 `apply` 才会按待付款金额生成付款明细。复杂、部分或矛盾评论只进入待核对。
+- 新导入的钉钉请款将可信的已支付评论作为财务核对依据。已有历史请款的评论处理读 `DINGTALK_AUTO_PAYMENT_MODE`，`preview` 显示候选，`apply` 按待付款金额生成付款明细。复杂、部分或矛盾评论进入待核对。
 - 来源固定只读取中国区的 `COMPLETED` 和 `RUNNING` 记录，排除已终止或明确拒绝项；钉钉单号在所有批次全局去重。
 
 ## ERP 运营支出 OA 接口

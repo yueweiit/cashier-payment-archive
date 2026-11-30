@@ -514,6 +514,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     ensure_payment_detail_tables(conn)
     ensure_column(conn, "payment_records", "version", "INTEGER NOT NULL DEFAULT 1")
     ensure_batch_operations_table(conn)
+    ensure_dingtalk_import_tables(conn)
     # Ownership predicates require the current ledger schema, and its guards
     # require logical-root/history tables. Prepare schema only here: financial
     # history baselines must still follow the monetary backfills below.
@@ -853,6 +854,49 @@ def _insert_payable_baseline(
             row["region_review_status"] if "region_review_status" in row_columns else "pending",
             included,
         ),
+    )
+
+
+def ensure_dingtalk_import_tables(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS dingtalk_import_runs (
+            run_day TEXT PRIMARY KEY,
+            status TEXT NOT NULL CHECK(status IN ('waiting', 'failed', 'succeeded')),
+            batch_id INTEGER REFERENCES request_batches(id) ON DELETE SET NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT NOT NULL,
+            imported_count INTEGER NOT NULL DEFAULT 0,
+            duplicate_count INTEGER NOT NULL DEFAULT 0,
+            issue_count INTEGER NOT NULL DEFAULT 0,
+            processed_sources_json TEXT NOT NULL DEFAULT '[]',
+            message TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS dingtalk_import_reviews (
+            logical_request_id INTEGER PRIMARY KEY,
+            run_day TEXT,
+            imported_at TEXT NOT NULL,
+            reviewed_at TEXT,
+            reviewed_by INTEGER REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS dingtalk_import_issues (
+            source_type TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            approval_no TEXT NOT NULL,
+            application_date TEXT,
+            reason TEXT NOT NULL,
+            first_seen_day TEXT NOT NULL,
+            last_seen_day TEXT NOT NULL,
+            resolved_at TEXT,
+            PRIMARY KEY (source_type, source_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_dingtalk_import_open_issues
+        ON dingtalk_import_issues(first_seen_day, source_type, source_id)
+        WHERE resolved_at IS NULL;
+        """
     )
 
 

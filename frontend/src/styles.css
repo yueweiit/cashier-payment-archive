@@ -70,6 +70,58 @@ button:disabled {
   min-height: 36px;
 }
 
+.auto-import-panel {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  border: 1px solid #dbe3e8;
+  border-radius: 8px;
+  background: #fff;
+  padding: 12px 16px;
+  font-size: 14px;
+}
+.auto-import-heading, .auto-import-run, .auto-import-filters, .dingtalk-review-control {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  overflow-wrap: anywhere;
+}
+.auto-import-heading > span, .auto-import-run, .auto-import-issues small {
+  color: #526672;
+}
+.auto-import-filters button, .dingtalk-review-control button {
+  white-space: normal;
+}
+.auto-import-filters [aria-pressed="true"] {
+  color: #175e56;
+  border-color: #21766f;
+  background: #e8f6f3;
+}
+.auto-import-issues {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 65vh;
+  overflow: auto;
+}
+.auto-import-issues li {
+  display: grid;
+  gap: 4px;
+  padding: 12px 0;
+  border-bottom: 1px solid #dbe3e8;
+  overflow-wrap: anywhere;
+}
+.auto-import-issues button { justify-self: start; }
+.dingtalk-review-control {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid #dbe3e8;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
 .brand-row,
 .sidebar-title,
 .app-brand,

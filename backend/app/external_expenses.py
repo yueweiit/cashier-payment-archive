@@ -262,6 +262,7 @@ WITH source_rows AS (
         NULL::text AS product_name,
         source_created_at,
         source_updated_at,
+        updated_at AS mirrored_at,
         raw_data
     FROM public.approval_expense_operation
 
@@ -290,6 +291,7 @@ WITH source_rows AS (
         product_name,
         source_created_at,
         source_updated_at,
+        updated_at AS mirrored_at,
         raw_data
     FROM public.approval_expense_purchase
 )
@@ -663,6 +665,7 @@ def _process_instance_query(
     applicant_ids: Optional[Iterable[str]] = None,
     source_ids: Optional[Iterable[str]] = None,
     include_inactive: bool = False,
+    updated_since: Optional[datetime] = None,
 ) -> list[Dict[str, Any]]:
     conditions = ["deleted_at IS NULL", "process_code = %s"]
     params: list[Any] = [PROCESS_SOURCE_CODES[source_type]]
@@ -675,8 +678,12 @@ def _process_instance_query(
         conditions.append("BTRIM(raw_payload->>'businessId') = %s")
         params.append(normalized_approval_no)
     elif date_from is not None and date_to is not None:
-        conditions.append("(create_time AT TIME ZONE 'Asia/Shanghai')::date BETWEEN %s AND %s")
+        date_condition = "(create_time AT TIME ZONE 'Asia/Shanghai')::date BETWEEN %s AND %s"
         params.extend([date_from, date_to])
+        if updated_since is not None:
+            date_condition = f"({date_condition} OR updated_at >= %s)"
+            params.append(updated_since)
+        conditions.append(date_condition)
     else:
         raise ExternalExpenseError("查询条件缺少申请日期")
     normalized_applicant_ids = sorted({str(value).strip() for value in applicant_ids or [] if str(value).strip()})
@@ -1106,6 +1113,7 @@ def _preview_conditions(
     source_types: Iterable[str],
     approval_no: str = "",
     applicant_ids: Optional[Iterable[str]] = None,
+    updated_since: Optional[datetime] = None,
 ) -> tuple[str, list[Any]]:
     normalized_sources = [source for source in source_types if source in ALLOWED_SOURCE_TYPES]
     conditions = [
@@ -1128,8 +1136,13 @@ def _preview_conditions(
     else:
         if date_from is None or date_to is None:
             raise ExternalExpenseError("查询条件缺少申请日期")
-        conditions.insert(0, "effective_date BETWEEN %s AND %s")
-        params[0:0] = [date_from, date_to]
+        date_condition = "effective_date BETWEEN %s AND %s"
+        window: list[Any] = [date_from, date_to]
+        if updated_since is not None:
+            date_condition = f"({date_condition} OR mirrored_at >= %s)"
+            window.append(updated_since)
+        conditions.insert(0, date_condition)
+        params[0:0] = window
     normalized_applicant_ids = sorted({str(value).strip() for value in applicant_ids or [] if str(value).strip()})
     if normalized_applicant_ids:
         conditions.append("creator_name = ANY(%s)")
@@ -1144,48 +1157,54 @@ def preview_external_expenses(
     source_types: Iterable[str],
     approval_no: str = "",
     applicant_ids: Optional[Iterable[str]] = None,
+    updated_since: Optional[datetime] = None,
+    include_applicant_options: bool = True,
 ) -> Dict[str, Any]:
     normalized_sources = [source for source in source_types if source in ALLOWED_SOURCE_TYPES]
     standard_sources = [source for source in normalized_sources if source in STANDARD_SOURCE_TYPES]
     rows: list[Dict[str, Any]] = []
     applicant_rows: list[Dict[str, Any]] = []
     if standard_sources:
-        condition_sql, params = _preview_conditions(date_from, date_to, standard_sources, approval_no, applicant_ids)
-        option_sql, option_params = _preview_conditions(date_from, date_to, standard_sources, approval_no, [])
+        condition_sql, params = _preview_conditions(
+            date_from, date_to, standard_sources, approval_no, applicant_ids, updated_since,
+        )
         query = f"""
             {SOURCE_ROWS_CTE}
             SELECT * FROM source_rows
             WHERE {condition_sql}
             ORDER BY effective_date DESC, approval_no DESC, source_type, source_id
         """
-        option_query = f"""
-            {SOURCE_ROWS_CTE}
-            SELECT creator_name, applicant_department, approval_title,
-                   execution_region, COUNT(*) AS count
-            FROM source_rows
-            WHERE {option_sql}
-              AND creator_name IS NOT NULL
-              AND BTRIM(creator_name) <> ''
-            GROUP BY creator_name, applicant_department, approval_title,
-                     execution_region
-            ORDER BY creator_name, count DESC
-        """
         with source_connection() as conn:
             rows.extend(conn.execute(query, params).fetchall())
-            applicant_rows.extend(conn.execute(option_query, option_params).fetchall())
+            if include_applicant_options:
+                option_sql, option_params = _preview_conditions(
+                    date_from, date_to, standard_sources, approval_no, [], updated_since,
+                )
+                option_query = f"""
+                    {SOURCE_ROWS_CTE}
+                    SELECT creator_name, applicant_department, approval_title,
+                           execution_region, COUNT(*) AS count
+                    FROM source_rows
+                    WHERE {option_sql}
+                      AND creator_name IS NOT NULL
+                      AND BTRIM(creator_name) <> ''
+                    GROUP BY creator_name, applicant_department, approval_title,
+                             execution_region
+                    ORDER BY creator_name, count DESC
+                """
+                applicant_rows.extend(conn.execute(option_query, option_params).fetchall())
     process_rows: list[tuple[str, Dict[str, Any]]] = []
     for source_type in normalized_sources:
         if source_type not in PROCESS_SOURCE_CODES:
             continue
-        instances = _process_instance_query(
-            source_type=source_type, date_from=date_from, date_to=date_to,
-            approval_no=approval_no, applicant_ids=applicant_ids,
-        )
-        option_instances = instances if not list(applicant_ids or []) else _process_instance_query(
-            source_type=source_type, date_from=date_from, date_to=date_to,
-            approval_no=approval_no, applicant_ids=[],
-        )
+        query_args = {"source_type": source_type, "date_from": date_from, "date_to": date_to, "approval_no": approval_no}
+        if updated_since is not None:
+            query_args["updated_since"] = updated_since
+        instances = _process_instance_query(**query_args, applicant_ids=applicant_ids)
         process_rows.extend((source_type, row) for row in instances if _process_allowed_in_china_workbench(row))
+        if not include_applicant_options:
+            continue
+        option_instances = instances if not list(applicant_ids or []) else _process_instance_query(**query_args, applicant_ids=[])
         for instance in option_instances:
             if not _process_allowed_in_china_workbench(instance):
                 continue

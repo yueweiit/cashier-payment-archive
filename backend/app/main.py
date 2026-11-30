@@ -62,6 +62,9 @@ from .daily_payables import (
     validate_daily_export_range,
 )
 from .daily_payables_export import MAX_CONCURRENT_EXPORTS, export_daily_payables_workbook
+from .dingtalk_import_state import (
+    daily_import_summary, designate_daily_import_batch, record_import_review, resolve_import_issue, shanghai_today,
+)
 from .excel_io import (
     CORE_FIELDS,
     EXPORT_FORMAT_VERSION,
@@ -1899,6 +1902,81 @@ def rollover_batch(
     }
 
 
+@app.get("/api/batches/{batch_id}/dingtalk-auto-import")
+def get_daily_import_summary(
+    batch_id: int, user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
+) -> Dict[str, Any]:
+    with connect() as conn:
+        require_batch(conn, batch_id)
+        return daily_import_summary(conn, batch_id, shanghai_today())
+
+
+@app.put("/api/batches/{batch_id}/dingtalk-auto-import/target")
+def set_daily_import_target(
+    batch_id: int, user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
+) -> Dict[str, Any]:
+    today = shanghai_today()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        batch = require_batch(conn, batch_id)
+        try:
+            start = date.fromisoformat(batch["start_date"] or "")
+            end = date.fromisoformat(batch["end_date"] or "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="请先设置该草稿的起止日期") from exc
+        if batch["status"] != "draft" or not start <= today <= end:
+            raise HTTPException(status_code=400, detail="请选择日期涵盖今天的草稿批次")
+        designate_daily_import_batch(conn, batch_id, user["id"])
+        return daily_import_summary(conn, batch_id, today)
+
+
+@app.get("/api/dingtalk-auto-import/issues")
+def list_daily_import_issues(
+    user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
+) -> Dict[str, Any]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT source_type, source_id, approval_no, application_date, reason, first_seen_day, last_seen_day
+            FROM dingtalk_import_issues WHERE resolved_at IS NULL
+            ORDER BY first_seen_day, source_type, source_id
+            """
+        ).fetchall()
+    return {"issues": rows_to_dicts(rows)}
+
+
+@app.post("/api/batches/{batch_id}/requests/{request_id}/dingtalk-review")
+def review_daily_import_request(
+    batch_id: int, request_id: int, user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
+) -> Dict[str, Any]:
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if require_batch(conn, batch_id)["status"] != "draft":
+            raise HTTPException(status_code=400, detail="只能在草稿批次确认钉钉请款")
+        request = require_accessible_request(conn, batch_id, request_id, user)
+        logical_id = request["logical_request_id"] or request["id"]
+        review = conn.execute(
+            "SELECT reviewed_at FROM dingtalk_import_reviews WHERE logical_request_id = ?", (logical_id,)
+        ).fetchone()
+        if review is None:
+            raise HTTPException(status_code=404, detail="该请款没有钉钉导入核对任务")
+        if review["reviewed_at"]:
+            return {"reviewed_at": review["reviewed_at"]}
+        reviewed_at = now_iso()
+        conn.execute(
+            """
+            UPDATE dingtalk_import_reviews SET reviewed_at = ?, reviewed_by = ?
+            WHERE logical_request_id = ?
+            """,
+            (reviewed_at, user["id"], logical_id),
+        )
+        write_audit(
+            conn, user["id"], "dingtalk.import_review", "request", request_id, batch_id,
+            new_value={"reviewed_at": reviewed_at},
+        )
+    return {"reviewed_at": reviewed_at}
+
+
 @app.get("/api/batches/{batch_id}")
 def get_batch(batch_id: int, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
     with connect() as conn:
@@ -2287,6 +2365,8 @@ def workbench_pending_sql(prefix: str = "") -> str:
 
 def workbench_request(row: sqlite3.Row | Dict[str, Any], *, for_export: bool = False) -> Dict[str, Any]:
     request = row_to_dict(row)
+    if "dingtalk_review_pending" in request:
+        request["dingtalk_review_pending"] = bool(request["dingtalk_review_pending"])
     if not for_export:
         request["business_unit"] = business_unit_for_applicant(effective_request_applicant(request))
         request["workbench_sheet"] = workbench_sheet_name(request.get("source_sheet"), request.get("raw_extra"))
@@ -2457,10 +2537,16 @@ def list_requests(
             SELECT payment_requests.*,
                    {dingtalk_payment_refused_sql('payment_requests.raw_extra_json')} AS payment_refused,
                    erp_ownership.owner AS erp_payment_owner,
+                   dingtalk_review.run_day AS dingtalk_auto_import_day,
+                   dingtalk_review.reviewed_at AS dingtalk_reviewed_at,
+                   dingtalk_review.logical_request_id IS NOT NULL
+                       AND dingtalk_review.reviewed_at IS NULL AS dingtalk_review_pending,
                    (SELECT COUNT(*) FROM payment_records WHERE payment_records.request_id = payment_requests.id) AS payment_count
             FROM payment_requests
             LEFT JOIN (SELECT logical_request_id AS erp_logical_root, owner FROM erp_operating_expense_ownership) erp_ownership
                 ON erp_ownership.erp_logical_root=COALESCE(NULLIF(payment_requests.logical_request_id,0), payment_requests.id)
+            LEFT JOIN dingtalk_import_reviews dingtalk_review
+                ON dingtalk_review.logical_request_id=COALESCE(NULLIF(payment_requests.logical_request_id,0), payment_requests.id)
             WHERE {' AND '.join(conditions)}
             ORDER BY payment_requests.id DESC
             """,
@@ -5712,6 +5798,40 @@ async def import_employee_departments(
     return result
 
 
+def load_external_expense_preview_rows(
+    conn, source_rows: list[Dict[str, Any]], *, include_request_data: bool = False,
+) -> list[Dict[str, Any]]:
+    approval_counts = Counter(row.get("approval_no") for row in source_rows if row.get("approval_no"))
+    approval_nos = [row.get("approval_no") for row in source_rows]
+    approval_nos.extend(number for row in source_rows for number in (row.get("related_approval_nos") or []))
+    duplicates = external_expense_duplicate_map(conn, approval_nos)
+    rows = []
+    for source in source_rows:
+        # Both preview and commit may inspect this same source snapshot.
+        row = {**source, "errors": list(source.get("errors") or []), "warnings": list(source.get("warnings") or [])}
+        mark_china_workbench_external_expense(row)
+        mapped, mapping, _ = apply_employee_department_mapping(conn, row.pop("request_data", None) or {})
+        if mapping:
+            row["original_applicant_department"] = row.get("applicant_department")
+            row["applicant_department"] = mapping["second_level_department"]
+        row["workbench_sheet"] = resolve_dingtalk_workbench_sheet(mapped.get("source_sheet"), mapped.get("raw_extra"))
+        approval_no = row.get("approval_no") or ""
+        if approval_counts[approval_no] > 1:
+            row["source_conflict"] = True
+            if "同一钉钉单号存在多条来源记录" not in row["errors"]:
+                row["errors"].append("同一钉钉单号存在多条来源记录")
+        related_existing = [number for number in (row.get("related_approval_nos") or []) if number in duplicates]
+        if related_existing:
+            row["warnings"].append(f"关联审批已存在：{'、'.join(related_existing)}")
+        row["duplicate"] = duplicates.get(approval_no)
+        row["importable"] = not row["errors"] and row["duplicate"] is None
+        row["needs_workbench_sheet"] = row["importable"] and row["workbench_sheet"] is None
+        if include_request_data:
+            row["request_data"] = mapped
+        rows.append(row)
+    return rows
+
+
 @app.post("/api/external-expenses/preview")
 def preview_external_expense_rows(
     payload: ExternalExpensePreviewIn,
@@ -5731,27 +5851,8 @@ def preview_external_expense_rows(
     except ExternalExpenseError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    rows = source_result["rows"]
-    approval_counts = Counter(row.get("approval_no") for row in rows if row.get("approval_no"))
-    conflict_approval_nos = {approval_no for approval_no, count in approval_counts.items() if count > 1}
     with connect() as conn:
-        duplicates = external_expense_duplicate_map(
-            conn,
-            [
-                *[row.get("approval_no") for row in rows],
-                *[
-                    approval_no
-                    for row in rows
-                    for approval_no in (row.get("related_approval_nos") or [])
-                ],
-            ],
-        )
-        for source_row in rows:
-            mapped, mapping, _ = apply_employee_department_mapping(conn, dict(source_row.get("request_data") or {}))
-            if mapping:
-                source_row["original_applicant_department"] = source_row.get("applicant_department")
-                source_row["applicant_department"] = mapping["second_level_department"]
-                source_row["request_data"] = mapped
+        public_rows = load_external_expense_preview_rows(conn, source_result["rows"])
         applicant_options = []
         for option in source_result["applicant_options"]:
             mapping, _ = resolve_employee_department(
@@ -5764,28 +5865,6 @@ def preview_external_expense_rows(
                 "original_department": option.get("department"),
                 "department": mapping["second_level_department"] if mapping else option.get("department"),
             })
-
-    public_rows: list[Dict[str, Any]] = []
-    for source_row in rows:
-        row = {key: value for key, value in source_row.items() if key != "request_data"}
-        request_data = source_row.get("request_data") or {}
-        row["workbench_sheet"] = resolve_dingtalk_workbench_sheet(request_data.get("source_sheet"), request_data.get("raw_extra"))
-        approval_no = row.get("approval_no") or ""
-        if approval_no in conflict_approval_nos:
-            row["source_conflict"] = True
-            if "同一钉钉单号存在多条来源记录" not in row["errors"]:
-                row["errors"].append("同一钉钉单号存在多条来源记录")
-        related_existing = [
-            related_no
-            for related_no in (row.get("related_approval_nos") or [])
-            if related_no in duplicates
-        ]
-        if related_existing:
-            row["warnings"].append(f"关联审批已存在：{'、'.join(related_existing)}")
-        row["duplicate"] = duplicates.get(approval_no)
-        row["importable"] = not row["errors"] and row["duplicate"] is None
-        row["needs_workbench_sheet"] = row["importable"] and row["workbench_sheet"] is None
-        public_rows.append(row)
 
     summary = {
         "matched": len(public_rows),
@@ -5860,17 +5939,6 @@ def import_external_expense_rows(
     except ExternalExpenseError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    for source_row in source_rows:
-        mark_china_workbench_external_expense(source_row)
-
-    rows_by_key = {(row["source_type"], row["source_id"]): row for row in source_rows}
-    missing_keys = [key for key in selected_sheets if key not in rows_by_key]
-    invalid_rows = [row for row in source_rows if row.get("errors")]
-    candidate_rows = [row for row in source_rows if not row.get("errors")]
-    imported_ids: list[int] = []
-    imported_rows: list[Dict[str, Any]] = []
-    skipped_duplicates: list[Dict[str, Any]] = []
-
     with BatchOperationLease(batch_id, "external-expense-import", user.get("id")) as operation, connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_batch_operation_available(conn, batch_id)
@@ -5878,128 +5946,145 @@ def import_external_expense_rows(
         if batch["status"] != "draft":
             raise HTTPException(status_code=400, detail="只能向草稿批次导入中间表数据")
         checked_expected_version(batch, initial_batch_version, "request_batch", batch_id)
-        existing_request_count = conn.execute(
-            "SELECT COUNT(*) AS count FROM payment_requests WHERE batch_id = ?",
-            (batch_id,),
-        ).fetchone()["count"]
-        duplicates = external_expense_duplicate_map(conn, [row.get("approval_no") for row in candidate_rows])
-        for source_row in candidate_rows:
-            approval_no = source_row.get("approval_no") or ""
-            duplicate = duplicates.get(approval_no)
-            if duplicate:
-                skipped_duplicates.append({
-                    "source_type": source_row["source_type"],
-                    "source_id": source_row["source_id"],
-                    "approval_no": approval_no,
-                    "existing": duplicate,
-                })
-                continue
-            request_data, _, _ = apply_employee_department_mapping(conn, dict(source_row["request_data"]))
-            raw_sheet = canonical_sheet_name(request_data.get("source_sheet"))
-            raw_extra = dict(request_data.get("raw_extra") or {})
-            automatic_sheet = resolve_dingtalk_workbench_sheet(raw_sheet, raw_extra)
-            selected_sheet = selected_sheets.get((source_row["source_type"], source_row["source_id"]))
-            target_sheet = automatic_sheet or selected_sheet
-            if not target_sheet or (automatic_sheet and selected_sheet and automatic_sheet != selected_sheet):
-                detail = (
-                    "钉钉归组已更新，请重新查询后导入" if target_sheet else "无法确认钉钉归属，请在预览中选择已有公司分组"
-                )
-                invalid_rows.append({**source_row, "errors": [detail]})
-                continue
-            apply_dingtalk_workbench_assignment(request_data, target_sheet, automatic=bool(automatic_sheet))
-            request_id = insert_request(
-                conn,
-                batch_id,
-                request_data,
-                user["id"],
-                user["role"],
-                create_summary_payment=False,
-                preserve_expected_payment_account_source=True,
-            )
-            imported_ids.append(request_id)
-            imported_rows.append({
+        result = persist_external_expense_rows(
+            conn, batch, source_rows, selected_sheets, actor_id=user["id"], actor_role=user["role"],
+        )
+        operation.set_result(result)
+    return result
+
+
+def persist_external_expense_rows(
+    conn, batch, source_rows: list[Dict[str, Any]],
+    selected_sheets: dict[tuple[str, str], Optional[str]], *,
+    actor_id: Optional[int], actor_role: str, scheduled_day: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Write selected sources in the caller's locked, version-checked draft transaction."""
+    batch_id = batch["id"]
+    prepared = load_external_expense_preview_rows(conn, source_rows, include_request_data=True)
+    found_keys = {(row["source_type"], row["source_id"]) for row in prepared}
+    missing_keys = [key for key in selected_sheets if key not in found_keys]
+    invalid_rows = [row for row in prepared if row["errors"]]
+    candidate_rows = [row for row in prepared if not row["errors"]]
+    imported_ids: list[int] = []
+    imported_rows: list[Dict[str, Any]] = []
+    skipped_duplicates: list[Dict[str, Any]] = []
+    existing_request_count = conn.execute(
+        "SELECT COUNT(*) AS count FROM payment_requests WHERE batch_id = ?",
+        (batch_id,),
+    ).fetchone()["count"]
+    for source_row in candidate_rows:
+        approval_no = source_row.get("approval_no") or ""
+        duplicate = source_row["duplicate"]
+        if duplicate:
+            resolve_import_issue(conn, source_row["source_type"], source_row["source_id"])
+            skipped_duplicates.append({
                 "source_type": source_row["source_type"],
                 "source_id": source_row["source_id"],
                 "approval_no": approval_no,
-                "warnings": source_row.get("warnings", []),
-                "request_data": request_data,
+                "existing": duplicate,
             })
-            duplicates[approval_no] = {
-                "request_id": request_id,
-                "batch_id": batch_id,
-                "batch_name": batch["name"],
-            }
-
-        job_id: Optional[int] = None
-        if imported_ids:
-            meta = {
-                "request_ids": imported_ids,
-                "source_items": [
-                    {key: row[key] for key in ("source_type", "source_id", "approval_no")}
-                    for row in imported_rows
-                ],
-                "warnings": [
-                    {"approval_no": row["approval_no"], "messages": row["warnings"]}
-                    for row in imported_rows
-                    if row["warnings"]
-                ],
-                "errors": [
-                    {"source_type": row["source_type"], "source_id": row["source_id"], "messages": row["errors"]}
-                    for row in invalid_rows
-                ],
-                "missing_source_items": [
-                    {"source_type": source_type, "source_id": source_id}
-                    for source_type, source_id in missing_keys
-                ],
-            }
-            job_id = write_import_job(
-                conn,
-                "external-expenses",
-                f"中间表拉取-{date.today().isoformat()}",
-                "imported",
-                batch_id,
-                imported_rows,
-                skipped_duplicates,
-                meta,
-                user["id"],
+            continue
+        request_data = source_row["request_data"]
+        automatic_sheet = source_row["workbench_sheet"]
+        selected_sheet = selected_sheets.get((source_row["source_type"], source_row["source_id"]))
+        target_sheet = automatic_sheet or selected_sheet
+        if not target_sheet or (automatic_sheet and selected_sheet and automatic_sheet != selected_sheet):
+            detail = (
+                "钉钉归组已更新，请重新查询后导入" if target_sheet else "无法确认钉钉归属，请在预览中选择已有公司分组"
             )
-            write_audit(
-                conn,
-                user["id"],
-                "import.external_expenses",
-                "batch",
-                batch_id,
-                batch_id,
-                new_value={
-                    "job_id": job_id,
-                    "imported_rows": len(imported_ids),
-                    "duplicate_rows": len(skipped_duplicates),
-                    "invalid_rows": len(invalid_rows) + len(missing_keys),
-                },
-            )
-            if existing_request_count == 0:
-                create_batch_snapshot(conn, batch_id, "baseline", user["id"], replace_existing=True)
+            invalid_rows.append({**source_row, "errors": [detail]})
+            continue
+        apply_dingtalk_workbench_assignment(request_data, target_sheet, automatic=bool(automatic_sheet))
+        request_id = insert_request(
+            conn,
+            batch_id,
+            request_data,
+            actor_id,
+            actor_role,
+            create_summary_payment=False,
+            preserve_expected_payment_account_source=True,
+        )
+        imported_ids.append(request_id)
+        imported_rows.append({
+            "source_type": source_row["source_type"],
+            "source_id": source_row["source_id"],
+            "approval_no": approval_no,
+            "warnings": source_row.get("warnings", []),
+            "request_data": request_data,
+        })
+        resolve_import_issue(conn, source_row["source_type"], source_row["source_id"])
+        record_import_review(conn, request_id, scheduled_day, now_iso())
 
-        response_payload = {
-            "status": "imported",
-            "job_id": job_id,
-            "batch_id": batch_id,
-            "imported_rows": len(imported_ids),
-            "duplicate_rows": len(skipped_duplicates),
-            "invalid_rows": len(invalid_rows) + len(missing_keys),
-            "warnings": sum(1 for row in imported_rows if row["warnings"]),
-            "duplicates": skipped_duplicates,
+    job_id: Optional[int] = None
+    if imported_ids:
+        meta = {
+            "request_ids": imported_ids,
+            "source_items": [
+                {key: row[key] for key in ("source_type", "source_id", "approval_no")}
+                for row in imported_rows
+            ],
+            "warnings": [
+                {"approval_no": row["approval_no"], "messages": row["warnings"]}
+                for row in imported_rows
+                if row["warnings"]
+            ],
             "errors": [
                 {"source_type": row["source_type"], "source_id": row["source_id"], "messages": row["errors"]}
                 for row in invalid_rows
-            ] + [
-                {"source_type": source_type, "source_id": source_id, "messages": ["来源记录不存在"]}
+            ],
+            "missing_source_items": [
+                {"source_type": source_type, "source_id": source_id}
                 for source_type, source_id in missing_keys
             ],
         }
-        operation.set_result(response_payload)
+        if scheduled_day is not None:
+            meta["scheduled_day"] = scheduled_day
+        job_id = write_import_job(
+            conn,
+            "external-expenses",
+            f"中间表拉取-{scheduled_day or date.today().isoformat()}",
+            "imported",
+            batch_id,
+            imported_rows,
+            skipped_duplicates,
+            meta,
+            actor_id,
+        )
+        write_audit(
+            conn,
+            actor_id,
+            "import.external_expenses",
+            "batch",
+            batch_id,
+            batch_id,
+            new_value={
+                **({"scheduled_day": scheduled_day} if scheduled_day is not None else {}),
+                "job_id": job_id,
+                "imported_rows": len(imported_ids),
+                "duplicate_rows": len(skipped_duplicates),
+                "invalid_rows": len(invalid_rows) + len(missing_keys),
+            },
+        )
+        if existing_request_count == 0:
+            create_batch_snapshot(conn, batch_id, "baseline", actor_id, replace_existing=True)
 
-    return response_payload
+    return {
+        "status": "imported",
+        "job_id": job_id,
+        "batch_id": batch_id,
+        "imported_rows": len(imported_ids),
+        "duplicate_rows": len(skipped_duplicates),
+        "invalid_rows": len(invalid_rows) + len(missing_keys),
+        "warnings": sum(1 for row in imported_rows if row["warnings"]),
+        "duplicates": skipped_duplicates,
+        "errors": [
+            {"source_type": row["source_type"], "source_id": row["source_id"], "messages": row["errors"]}
+            for row in invalid_rows
+        ] + [
+            {"source_type": source_type, "source_id": source_id, "messages": ["来源记录不存在"]}
+            for source_type, source_id in missing_keys
+        ],
+    }
 
 
 @contextmanager
@@ -6603,7 +6688,13 @@ def _sync_external_expense_metadata_blocking(
         if batch["status"] != "draft":
             raise HTTPException(status_code=400, detail="只能同步草稿批次的钉钉状态")
         current_rows = conn.execute(
-            "SELECT * FROM payment_requests WHERE batch_id = ? ORDER BY id",
+            """
+            SELECT r.*, EXISTS (
+                SELECT 1 FROM dingtalk_import_reviews review
+                WHERE review.logical_request_id = COALESCE(NULLIF(r.logical_request_id, 0), r.id)
+            ) AS requires_manual_payment
+            FROM payment_requests r WHERE r.batch_id = ? ORDER BY r.id
+            """,
             (batch_id,),
         ).fetchall()
         current_sync_rows = {
@@ -6931,6 +7022,14 @@ def _sync_external_expense_metadata_blocking(
                             classification = "ignored"
                             classification_reason = "同一请款已有更早的付款候选"
                             skipped += 1
+                        elif row["requires_manual_payment"] or auto_payment_mode == "preview":
+                            candidate_request_ids.add(request_id)
+                            payment_candidates += 1
+                            classification = "preview_candidate"
+                            classification_reason = (
+                                "请由财务核对后在付款记录中手动登记" if row["requires_manual_payment"]
+                                else "预览模式：核对后切换 apply 可自动生成付款"
+                            )
                         elif auto_payment_mode == "apply":
                             candidate_request_ids.add(request_id)
                             payment_candidates += 1
@@ -6971,11 +7070,6 @@ def _sync_external_expense_metadata_blocking(
                                 },
                             )
                             pending_amount = 0
-                        elif auto_payment_mode == "preview":
-                            candidate_request_ids.add(request_id)
-                            payment_candidates += 1
-                            classification = "preview_candidate"
-                            classification_reason = "预览模式：核对后切换 apply 可自动生成付款"
                         else:
                             classification = "ignored"
                             classification_reason = "自动付款功能已关闭"
@@ -8511,6 +8605,8 @@ def export_batch(
     workbench_sheet: str = "",
     dingtalk_lifecycle: str = "active",
     execution_region: str = "",
+    dingtalk_auto_import_day: str = "",
+    dingtalk_review_pending: bool = False,
     user: Dict[str, Any] = Depends(current_user),
 ) -> StreamingResponse:
     with connect() as conn:
@@ -8531,6 +8627,18 @@ def export_batch(
                 dingtalk_lifecycle=resolved_lifecycle,
                 execution_region=execution_region,
             )
+            review_root = "COALESCE(NULLIF(payment_requests.logical_request_id, 0), payment_requests.id)"
+            if dingtalk_auto_import_day:
+                conditions.append(
+                    "copied_from_request_id IS NULL AND EXISTS (SELECT 1 FROM dingtalk_import_reviews r "
+                    f"WHERE r.logical_request_id = {review_root} AND r.run_day = ?)"
+                )
+                params.append(dingtalk_auto_import_day)
+            if dingtalk_review_pending:
+                conditions.append(
+                    "EXISTS (SELECT 1 FROM dingtalk_import_reviews r "
+                    f"WHERE r.logical_request_id = {review_root} AND r.reviewed_at IS NULL)"
+                )
         else:
             conditions, params = payment_request_filter_parts(
                 batch_id,
@@ -8973,6 +9081,7 @@ def external_expense_duplicate_map(conn, approval_nos: Iterable[Any]) -> Dict[st
                    TRIM(payment_requests.dingding_id) AS approval_no,
                    payment_requests.batch_id,
                    payment_requests.source_sheet,
+                   workbench_sheet(payment_requests.source_sheet, payment_requests.raw_extra_json) AS workbench_sheet,
                    request_batches.name AS batch_name
             FROM payment_requests
             JOIN request_batches ON request_batches.id = payment_requests.batch_id
@@ -8990,6 +9099,7 @@ def external_expense_duplicate_map(conn, approval_nos: Iterable[Any]) -> Dict[st
                     "batch_id": row["batch_id"],
                     "batch_name": row["batch_name"],
                     "source_sheet": row["source_sheet"],
+                    "workbench_sheet": row["workbench_sheet"],
                 },
             )
     return duplicates
@@ -9323,7 +9433,7 @@ def insert_request(
     conn,
     batch_id: int,
     data: Dict[str, Any],
-    user_id: int,
+    user_id: Optional[int],
     user_role: str = ROLE_GENERAL_MANAGER,
     *,
     create_summary_payment: bool = True,
@@ -9828,7 +9938,7 @@ def write_import_job(
     rows: list[Dict[str, Any]],
     duplicates: list[Dict[str, Any]],
     meta: Dict[str, Any],
-    user_id: int,
+    user_id: Optional[int],
 ) -> int:
     cursor = conn.execute(
         """

@@ -1,4 +1,4 @@
-import { ClipboardEvent, DragEvent, FormEvent, Fragment, KeyboardEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { ClipboardEvent, DragEvent, FormEvent, Fragment, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlignLeft,
@@ -73,6 +73,8 @@ import {
   WeeklyMergeRow,
 } from "./api";
 import { Login } from "./Login";
+import { Modal } from "./Modal";
+import { DingtalkAutoImportPanel, DingtalkReviewControl, matchesDingtalkImportFilter, useDingtalkImportSummary, type DingtalkImportFilter } from "./DingTalkAutoImport";
 import { currentLanguage, LanguageProvider, useLanguage } from "./i18n";
 import { buildDirtyGridPayload, sameSheetOrder } from "./gridSave";
 import { canDirectlyEditGridField, isErpLockedRequestField, normalizeCellValue, parseClipboardTable } from "./gridClipboard";
@@ -132,6 +134,9 @@ const generalManagerControlledFields = new Set<keyof PaymentRequest>([
   "general_manager_opinion",
 ]);
 const calculatedRequestFields = new Set<keyof PaymentRequest>([
+  "dingtalk_auto_import_day",
+  "dingtalk_review_pending",
+  "dingtalk_reviewed_at",
   "business_unit",
   "paid_amount",
   "pending_amount",
@@ -1042,12 +1047,21 @@ function DailyPayableDetailCard({ item }: { item: DailyPayableDetail }) {
 
 function TopbarImportActions({
   selectedBatch,
+  toolsCollapsed,
+  autoImport,
   hasUnsavedChanges,
   reloadBatches,
   onImported,
   setMessage,
 }: {
   selectedBatch: Batch | null;
+  toolsCollapsed: boolean;
+  autoImport: {
+    data: ReturnType<typeof useDingtalkImportSummary>;
+    filter: DingtalkImportFilter;
+    onFilter: (filter: DingtalkImportFilter) => void;
+    pendingCount: number;
+  };
   hasUnsavedChanges: boolean;
   reloadBatches: () => Promise<void>;
   onImported: () => void;
@@ -1063,7 +1077,7 @@ function TopbarImportActions({
   const [mappingGroupOptions, setMappingGroupOptions] = useState<string[]>([]);
   const [mappingGroup, setMappingGroup] = useState("");
   const [mappingError, setMappingError] = useState("");
-  const [externalImportOpen, setExternalImportOpen] = useState(false);
+  const [lookupApprovalNo, setLookupApprovalNo] = useState<string | null>(null);
   const [mergePreview, setMergePreview] = useState<WeeklyMergePreview | null>(null);
   const [importToolsOpen, setImportToolsOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<"weekly" | "weekly-merge" | "dingtalk" | "employee-departments" | "rollback" | null>(null);
@@ -1333,7 +1347,7 @@ function TopbarImportActions({
 
   return (
     <>
-      <section className={`import-toolbar-panel${importToolsOpen ? " expanded" : ""}`} aria-label="数据导入与同步">
+      <section className={`import-toolbar-panel${importToolsOpen ? " expanded" : ""}${toolsCollapsed ? " mobile-import-tools-collapsed" : ""}`} aria-label="数据导入与同步">
         <div className="import-toolbar-summary">
           <div className="import-toolbar-title">
             <strong>数据导入与同步</strong>
@@ -1343,7 +1357,7 @@ function TopbarImportActions({
             <button
               className="ghost-button compact-import-button"
               type="button"
-              onClick={() => setExternalImportOpen(true)}
+              onClick={() => setLookupApprovalNo("")}
               disabled={!selectedBatch || selectedBatch.status !== "draft" || hasUnsavedChanges || busyAction !== null}
               title={hasUnsavedChanges ? "请先保存或放弃未保存修改" : selectedBatch?.status === "archived" ? "只能向草稿批次导入" : "查找并导入钉钉请款"}
             >
@@ -1508,10 +1522,17 @@ function TopbarImportActions({
           </div>
         </Modal>
       )}
-      {externalImportOpen && selectedBatch && (
+      {selectedBatch && <DingtalkAutoImportPanel key={selectedBatch.id} batch={selectedBatch} {...autoImport}
+        hasUnsavedChanges={hasUnsavedChanges} onRefresh={async () => {
+          await reloadBatches();
+          if (!hasUnsavedChangesRef.current) onImported();
+        }}
+        onLookup={setLookupApprovalNo} lookupEnabled={selectedBatch.status === "draft" && !hasUnsavedChanges && busyAction === null} />}
+      {lookupApprovalNo !== null && selectedBatch && (
         <ExternalExpenseImportDialog
           batch={selectedBatch}
-          onClose={() => setExternalImportOpen(false)}
+          initialApprovalNo={lookupApprovalNo}
+          onClose={() => setLookupApprovalNo(null)}
           onImported={async () => {
             await reloadBatches();
             onImported();
@@ -1803,11 +1824,13 @@ function WeeklyMergeDialog({
 
 function ExternalExpenseImportDialog({
   batch,
+  initialApprovalNo,
   onClose,
   onImported,
   setMessage,
 }: {
   batch: Batch;
+  initialApprovalNo: string;
   onClose: () => void;
   onImported: () => Promise<void>;
   setMessage: (message: string) => void;
@@ -1816,7 +1839,7 @@ function ExternalExpenseImportDialog({
   const [dateFrom, setDateFrom] = useState(defaultDates.dateFrom);
   const [dateTo, setDateTo] = useState(defaultDates.dateTo);
   const [sourceTypes, setSourceTypes] = useState<ExternalExpenseSourceType[]>(["operation", "purchase", "monthly", "logistics"]);
-  const [approvalNo, setApprovalNo] = useState("");
+  const [approvalNo, setApprovalNo] = useState(initialApprovalNo);
   const [applicantIds, setApplicantIds] = useState<string[]>([]);
   const [applicantQuery, setApplicantQuery] = useState("");
   const [preview, setPreview] = useState<ExternalExpensePreview | null>(null);
@@ -1877,7 +1900,7 @@ function ExternalExpenseImportDialog({
         source_types: sourceTypes,
         approval_no: approvalNo.trim(),
         applicant_ids: applicantIds,
-        result_filter: resetSelection ? "importable" : resultFilter,
+        result_filter: resetSelection ? (approvalNo.trim() ? "matched" : "importable") : resultFilter,
         page: 1,
         page_size: 50,
       };
@@ -1886,7 +1909,7 @@ function ExternalExpenseImportDialog({
       setPreview(response);
       setPreviewPage(1);
       if (resetSelection) {
-        setResultFilter("importable");
+        setResultFilter(payload.result_filter);
         setSelectedKeys(new Set());
       }
     } catch (err) {
@@ -2133,7 +2156,8 @@ function ExternalExpenseImportDialog({
 }
 
 function ExternalExpenseValidation({ row }: { row: ExternalExpensePreviewRow }) {
-  if (row.duplicate) return <span className="external-validation duplicate">已存在：{row.duplicate.batch_name}</span>;
+  const { t } = useLanguage();
+  if (row.duplicate) return <span className="external-validation duplicate">{t("已存在", "Ya existe")} · {row.duplicate.batch_name} · {row.duplicate.workbench_sheet || row.duplicate.source_sheet || t("未分 Sheet", "Sin Sheet")}</span>;
   if (row.errors.length) return <span className="external-validation invalid">{row.errors.join("；")}</span>;
   if (row.warnings.length) return <span className="external-validation warning"><AlertTriangle size={13} />{row.warnings.join("；")}</span>;
   return <span className="external-validation ready">可导入</span>;
@@ -2161,6 +2185,10 @@ function Workspace({
   const { language, t } = useLanguage();
   const isSmallScreen = useSmallScreen();
   const [gridRows, setGridRows] = useState<GridRow[]>([]);
+  const importSummary = useDingtalkImportSummary(user.role === "business" ? undefined : selectedBatch?.id, refreshToken);
+  const [importFilter, setImportFilter] = useState<{ batchId: number; filter: DingtalkImportFilter } | null>(null);
+  const autoFilter = importFilter && importFilter.batchId === selectedBatch?.id ? importFilter.filter : "all";
+  const latestImportDay = importSummary.summary?.latest_import_day;
   const [dirtyCells, setDirtyCells] = useState<Set<string>>(new Set());
   const [deletedLocalIds, setDeletedLocalIds] = useState<Set<string>>(new Set());
   const [deletedSheetNames, setDeletedSheetNames] = useState<Set<string>>(new Set());
@@ -2272,7 +2300,8 @@ function Workspace({
     () => getSheetTabs(gridRows, sheetOrder, deletedSheetNames),
     [gridRows, sheetOrder, deletedSheetNames],
   );
-  const visibleRows = useMemo(() => gridRows.filter((row) => rowMatchesFilters(row, filters, activeSheet)), [gridRows, filters, activeSheet]);
+  const visibleRows = useMemo(() => gridRows.filter((row) => rowMatchesFilters(row, filters, activeSheet)
+    && matchesDingtalkImportFilter(row, autoFilter, latestImportDay)), [gridRows, filters, activeSheet, autoFilter, latestImportDay]);
   const visibleGridColumns = useMemo(() => {
     const byKey = new Map(gridColumns.map((column) => [String(column.key), column]));
     const hidden = new Set(gridPreference.hidden);
@@ -2281,7 +2310,7 @@ function Workspace({
       .filter((column): column is GridColumn => Boolean(column) && workbenchGridColumnVisible(String(column!.key), hidden));
   }, [gridPreference]);
   const visibleActiveRows = useMemo(() => visibleRows.filter((row) => !row.__deleted), [visibleRows]);
-  const hasActiveExportFilter = activeSheet !== ALL_SHEET || Object.entries(filters).some(([key, value]) => (
+  const hasActiveExportFilter = autoFilter !== "all" || activeSheet !== ALL_SHEET || Object.entries(filters).some(([key, value]) => (
     key === "dingtalk_lifecycle" ? value !== "active" : value.trim()
   ));
   const activeSheetRows = useMemo(
@@ -2684,6 +2713,8 @@ function Workspace({
       if (value) params.set(key, value);
     });
     if (activeSheet !== ALL_SHEET) params.set("workbench_sheet", activeSheet);
+    if (autoFilter === "latest" && latestImportDay) params.set("dingtalk_auto_import_day", latestImportDay);
+    if (autoFilter === "pending") params.set("dingtalk_review_pending", "true");
     window.open(`/api/batches/${selectedBatch.id}/export.xlsx?${params.toString()}`, "_blank");
   }
 
@@ -2809,6 +2840,7 @@ function Workspace({
     try {
       await api.updateSheetOrder(selectedBatch.id, nextOrder, selectedBatch.version, true);
       setSheetOrder(nextOrder);
+      setImportFilter(null);
       setFilters({
         q: "",
         payment_account: "",
@@ -3177,15 +3209,23 @@ function Workspace({
         </button>
       )}
       {canManageBatchOperations && (
-        <div className={isSmallScreen && !mobileToolsOpen ? "mobile-import-tools-collapsed" : ""}>
           <TopbarImportActions
             selectedBatch={selectedBatch}
+            toolsCollapsed={isSmallScreen && !mobileToolsOpen}
+            autoImport={{
+              data: importSummary,
+              filter: autoFilter,
+              onFilter: (filter) => {
+                setImportFilter({ batchId: selectedBatch.id, filter });
+                setSelectedRows([]);
+              },
+              pendingCount: gridRows.filter((row) => !row.__deleted && row.dingtalk_review_pending).length,
+            }}
             hasUnsavedChanges={hasUnsavedChanges || editorDirty}
             reloadBatches={reloadBatches}
             onImported={onImported}
             setMessage={setMessage}
           />
-        </div>
       )}
       <section className="content-panel">
         {isSmallScreen && (
@@ -3550,6 +3590,9 @@ function Workspace({
           batch={selectedBatch}
           user={user}
           request={editing}
+          reviewRecord={gridRows.find((row) => row.id === editing.id) || editing}
+          onReviewed={(id, at) => setGridRows((rows) => rows.map((row) => row.id === id
+            ? { ...row, dingtalk_reviewed_at: at, dingtalk_review_pending: false } : row))}
           initialTab={editorInitialTab}
           confirmationOpen={Boolean(pendingEditorNavigation)}
           reason={reason}
@@ -3820,26 +3863,6 @@ function BatchCreationDialog({
         )}
       </form>
     </Modal>
-  );
-}
-
-function Modal({ title, onClose, children, className = "", closeDisabled = false }: {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-  className?: string;
-  closeDisabled?: boolean;
-}) {
-  return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={closeDisabled ? undefined : onClose}>
-      <section className={`modal-panel ${className}`.trim()} role="dialog" aria-modal="true" aria-label={title} onMouseDown={(event) => event.stopPropagation()}>
-        <div className="modal-head">
-          <h2>{title}</h2>
-          <button className="ghost-button" onClick={onClose} type="button" disabled={closeDisabled}>关闭</button>
-        </div>
-        {children}
-      </section>
-    </div>
   );
 }
 
@@ -4745,6 +4768,8 @@ function RequestEditor({
   batch,
   user,
   request,
+  reviewRecord,
+  onReviewed,
   initialTab,
   confirmationOpen,
   reason,
@@ -4763,6 +4788,8 @@ function RequestEditor({
   batch: Batch;
   user: User;
   request: Partial<PaymentRequest>;
+  reviewRecord: Partial<PaymentRequest>;
+  onReviewed: (id: number, at: string) => void;
   initialTab: RequestEditorTab;
   confirmationOpen: boolean;
   reason: string;
@@ -5121,6 +5148,7 @@ function RequestEditor({
         </nav>
       </header>
       <div className="request-editor-content">
+        {user.role !== "business" && <DingtalkReviewControl batch={batch} record={reviewRecord} onReviewed={onReviewed} />}
         {erpOwned && <div className="editor-info-banner">付款由ERP管理，请在ERP维护付款及凭证。此处可查看历史和审批信息。</div>}
         {activeTab === "request" && (
           <div className="editor-tab-panel">
