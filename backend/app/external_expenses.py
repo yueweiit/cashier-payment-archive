@@ -150,11 +150,28 @@ class DiscoveryResult:
     query_timings: Dict[str, float]
 
 
+def dingtalk_app_credentials() -> tuple[str, str]:
+    values = _source_env_values()
+    return values.get("DINGTALK_APPKEY", ""), values.get("DINGTALK_APPSECRET", "")
+
+
+def dingtalk_app_token(client: httpx.Client, app_key: str, app_secret: str) -> str:
+    response = client.post(
+        "https://api.dingtalk.com/v1.0/oauth2/accessToken",
+        json={"appKey": app_key, "appSecret": app_secret},
+        follow_redirects=False,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    token = payload.get("accessToken") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise ExternalExpenseError("无法获取钉钉访问凭证")
+    return token
+
+
 class DingtalkAttachmentClient:
     def __init__(self) -> None:
-        values = _source_env_values()
-        app_key = values.get("DINGTALK_APPKEY")
-        app_secret = values.get("DINGTALK_APPSECRET")
+        app_key, app_secret = dingtalk_app_credentials()
         if not app_key or not app_secret:
             raise ExternalExpenseError("钉钉附件下载配置不完整")
         self.client = httpx.Client(
@@ -162,17 +179,7 @@ class DingtalkAttachmentClient:
             follow_redirects=True,
         )
         try:
-            response = self.client.post(
-                "https://api.dingtalk.com/v1.0/oauth2/accessToken",
-                json={"appKey": app_key, "appSecret": app_secret},
-            )
-            response.raise_for_status()
-            payload = response.json()
-            self.access_token = str(payload.get("accessToken") or "").strip()
-            if not self.access_token:
-                raise ExternalExpenseError(
-                    str(payload.get("message") or payload.get("errmsg") or "无法获取钉钉访问凭证")
-                )
+            self.access_token = dingtalk_app_token(self.client, app_key, app_secret)
         except ExternalExpenseError:
             self.client.close()
             raise

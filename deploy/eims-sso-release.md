@@ -24,14 +24,14 @@
 系统服务模板从 `/etc/cashier-payment-archive/sso.env` 读取环境变量。该文件应只对系统管理员可读，不提交到 Git。示例内容：
 
 ```ini
-PAYMENT_AUTH_MODE=hybrid
+PAYMENT_AUTH_MODE=eims
 PAYMENT_PUBLIC_BASE_URL=https://payment.yueweiportal.com
 EIMS_ISSUER=https://实际的-EIMS-域名
 EIMS_CLIENT_ID=实际客户端ID
 EIMS_CLIENT_SECRET=通过安全渠道取得的密钥
 ```
 
-`PAYMENT_AUTH_MODE` 可取 `local`（默认）、`hybrid`、`eims`。建议先用 `hybrid` 联调，全部账号绑定完成后改为 `eims`。`eims` 模式下，密码登录、密码修改和重置接口被拒绝，旧本地会话也被拒绝；新增本地用户时服务端生成不可见随机密码。切换回 `local` 时，SSO 会话会被拒绝。每次启动新的 SSO 登录都会清理当前浏览器的旧本地会话，登录失败不会恢复旧账号。
+`eims` 模式仅支持 EIMS。请先在测试环境联调并核对账号绑定。切换到此模式后，密码登录、密码修改和重置接口及旧本地会话均被拒绝，新增本地用户时服务端生成随机密码。`local` 模式提供密码登录。`hybrid` 模式提供[钉钉与密码登录](../README.md#钉钉登录)。每次启动新的 EIMS 登录都会清理当前浏览器的旧本地会话。
 
 每次 API 请求都会检查本地账号是否启用；EIMS 角色或账号状态变更不会主动删除已签发的本地会话，最长到 12 小时后失效。若业务要求即时撤销，需与 EIMS 另行设计会话撤销通知或在线状态校验。
 
@@ -43,9 +43,9 @@ EIMS_CLIENT_SECRET=通过安全渠道取得的密钥
 
 1. 用 SQLite Backup API 为生产库生成一致性备份，并保留当前代码包、服务配置和 Nginx 配置。启动新版本会添加会话字段和 `sso_transactions` 表；原业务表数据不变。
 2. 在测试环境注册 EIMS 客户端及外部系统目录。为至少一名普通用户和一名管理员建立绑定，分别检查本地角色、Sheet 范围及管理 API。
-3. 生产部署代码和 Nginx，配置 `PAYMENT_AUTH_MODE=hybrid`，重启服务。访问 `/api/auth/config` 确认模式，再从 EIMS 门户启动登录。
+3. 核对所有需要使用 EIMS 的本地账号均已绑定，再部署代码和 Nginx，配置 `PAYMENT_AUTH_MODE=eims` 并重启服务。访问 `/api/auth/config` 确认模式，再从 EIMS 门户启动登录。
 4. 验证未绑定、错误绑定、停用本地用户、篡改或重放 `state`、错误回调 URI、退出回调及会话过期。确认回调日志中没有 `code`、Token 或 Secret。
-5. 核对所有需要使用的本地账号均已绑定，轮换或停用默认管理员密码，再改为 `PAYMENT_AUTH_MODE=eims` 并重启。确认旧密码登录和旧本地会话被拒绝。
+5. 确认密码登录和旧本地会话被拒绝。
 
 ## EIMS 侧权限验收
 

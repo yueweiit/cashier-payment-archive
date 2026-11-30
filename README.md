@@ -15,9 +15,18 @@
 
 `local` 和 `hybrid` 模式可使用上述密码登录。生产使用前请设置环境变量 `PAYMENT_APP_ADMIN_PASSWORD` 后重新初始化数据库，或登录后在“管理”里新建管理员并停用默认账号。
 
-## EIMS 单点登录
+## 登录方式
 
-本系统可作为 EIMS OIDC Client 接入统一登录。认证模式由进程环境变量 `PAYMENT_AUTH_MODE` 控制：`local`（默认，原密码登录）、`hybrid`（密码与 EIMS 并行）、`eims`（仅 EIMS）。切到 `eims` 后，原本地登录会话和密码登录接口都不能继续访问系统；本地角色、Sheet 权限和墨西哥审批权限仍由本系统控制。
+进程环境变量 `PAYMENT_AUTH_MODE` 控制登录方式。`local`（默认）使用密码，`hybrid` 提供钉钉和密码登录，`eims` 仅提供 EIMS 登录。各模式都沿用本系统的角色、Sheet 权限和墨西哥审批权限。
+
+### 钉钉登录
+
+1. 打开[钉钉开发者后台](https://open-dev.dingtalk.com/)，选择出纳系统当前使用的企业内部应用。在「开发配置 → 安全设置」的「重定向 URL（回调域名）」中添加 `https://payment.yueweiportal.com/api/auth/dingtalk/callback`。如果后台只接受域名，填写 `payment.yueweiportal.com`。保留应用已有的回调地址。
+2. 在「开发配置 → 权限管理」确认应用有「通讯录个人信息读权限」（`Contact.User.Read`）和「成员信息读权限」，通讯录授权范围覆盖要登录的员工。按后台提示完成审批或发布。[获取用户通讯录个人信息](https://open.dingtalk.com/document/isvapp/dingtalk-retrieve-user-information) · [根据 unionid 获取用户 userid](https://open.dingtalk.com/document/orgapp/query-a-user-by-the-union-id)
+3. 服务端沿用钉钉审批附件的 `DINGTALK_APPKEY` 和 `DINGTALK_APPSECRET`。在 systemd 读取的 `/etc/cashier-payment-archive/sso.env` 中设置 `PAYMENT_AUTH_MODE=hybrid` 和 `PAYMENT_PUBLIC_BASE_URL=https://payment.yueweiportal.com`。发布时应用本仓库的 Nginx 回调日志配置，并重启服务。曾经用 EIMS 登录的用户需要重新登录。
+4. 管理员用已有账号密码进入「管理 → 用户」，在对应员工的现有账号上填写钉钉企业通讯录的员工 UserID。员工点击「使用钉钉登录」并授权后进入自己的账号。首次联调可先绑定一名员工，核对其可看到的 Sheet。[钉钉网页登录说明](https://open.dingtalk.com/document/orgapp/tutorial-obtaining-user-personal-information)
+
+### EIMS 单点登录
 
 EIMS 的 `app_user_id` 必须填写本系统管理页展示的“绑定 ID”，即 `users.id` 的十进制字符串。系统不会按姓名或邮箱查找账号，也不会在首次 SSO 登录时自动创建账号。EIMS 绑定缺失、本地账号不存在或停用时都会拒绝登录。
 

@@ -23,7 +23,6 @@ import {
   RefreshCcw,
   Save,
   Search,
-  Shield,
   SlidersHorizontal,
   Table2,
   Trash2,
@@ -34,6 +33,7 @@ import {
 import {
   api,
   AuthMode,
+  type AdminUser,
   isApiError,
   AttachmentLink,
   AuditLog,
@@ -72,6 +72,7 @@ import {
   WeeklyMergeResolution,
   WeeklyMergeRow,
 } from "./api";
+import { Login } from "./Login";
 import { currentLanguage, LanguageProvider, useLanguage } from "./i18n";
 import { buildDirtyGridPayload, sameSheetOrder } from "./gridSave";
 import { canDirectlyEditGridField, isErpLockedRequestField, normalizeCellValue, parseClipboardTable } from "./gridClipboard";
@@ -338,7 +339,8 @@ function AppContent() {
 
   const loginParams = new URLSearchParams(window.location.search);
   const ssoError = loginParams.get("sso_error");
-  const loggedOut = loginParams.get("logged_out") === "1";
+  const logoutReason = loginParams.get("logged_out");
+  const loggedOut = logoutReason === "1" || logoutReason === "binding_changed" ? logoutReason : null;
 
   function completeLocalLogin(nextUser: User) {
     const url = new URL(window.location.href);
@@ -362,104 +364,6 @@ function AppContent() {
   if (!user || ssoError) return <Login onLogin={completeLocalLogin} authMode={authMode} ssoError={ssoError} loggedOut={loggedOut} configError={message} />;
 
   return <Shell user={user} authMode={authMode} message={message} setMessage={setMessage} onLogout={() => setUser(null)} />;
-}
-
-const ssoErrorLabels: Record<string, [string, string]> = {
-  not_configured: ["SSO 尚未配置，请联系管理员", "SSO aún no está configurado; contacte al administrador"],
-  invalid_configuration: ["SSO 配置无效，请联系管理员", "La configuración de SSO no es válida; contacte al administrador"],
-  provider_unavailable: ["暂时无法连接 EIMS，请稍后重试", "No se puede conectar con EIMS; inténtelo más tarde"],
-  invalid_discovery: ["EIMS 服务配置校验失败，请联系管理员", "La configuración de EIMS no se pudo verificar; contacte al administrador"],
-  invalid_state: ["登录请求已过期或校验失败，请重新登录", "La solicitud de acceso caducó o no se pudo verificar; inténtelo de nuevo"],
-  access_denied: ["EIMS 未授权此次登录", "EIMS no autorizó este acceso"],
-  authorization_failed: ["EIMS 授权失败，请重新登录", "La autorización de EIMS falló; inténtelo de nuevo"],
-  token_exchange_failed: ["EIMS 登录凭据交换失败，请重新登录", "No se pudo completar el acceso con EIMS; inténtelo de nuevo"],
-  invalid_token_response: ["EIMS 返回了无效的登录凭据", "EIMS devolvió credenciales no válidas"],
-  userinfo_failed: ["无法从 EIMS 获取用户信息", "No se pudo obtener la información del usuario de EIMS"],
-  invalid_userinfo: ["EIMS 返回的用户信息无效", "La información de usuario de EIMS no es válida"],
-  binding_missing: ["EIMS 尚未绑定本系统账号，请联系管理员", "Su cuenta no está vinculada a este sistema; contacte al administrador"],
-  invalid_binding: ["EIMS 账号绑定值无效，请联系管理员", "La vinculación de la cuenta no es válida; contacte al administrador"],
-  account_missing: ["本系统中找不到绑定的账号，请联系管理员", "No se encontró la cuenta vinculada; contacte al administrador"],
-  account_disabled: ["本系统账号已停用，请联系管理员", "La cuenta de este sistema está desactivada; contacte al administrador"],
-  invalid_logout_state: ["退出回调校验失败；本地会话已退出", "No se pudo verificar la salida; la sesión local ya se cerró"],
-};
-
-function Login({ onLogin, authMode, ssoError, loggedOut, configError }: {
-  onLogin: (user: User) => void;
-  authMode: AuthMode;
-  ssoError: string | null;
-  loggedOut: boolean;
-  configError: string;
-}) {
-  const { language, t, toggleLanguage } = useLanguage();
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    setError("");
-    if (!username.trim() || !password) {
-      setError("请输入账号和密码");
-      return;
-    }
-    try {
-      const res = await api.login(username.trim(), password);
-      onLogin(res.user);
-    } catch (err) {
-      setError((err as Error).message);
-    }
-  }
-
-  return (
-    <main className="login-shell">
-      <form className="login-panel" onSubmit={submit} autoComplete="off">
-        <button className="login-language-button ghost-button" type="button" onClick={toggleLanguage}>
-          <Languages size={15} />{language === "zh" ? "Español" : "中文"}
-        </button>
-        <div className="brand-row">
-          <FileSpreadsheet size={28} />
-          <div>
-            <h1>{t("出纳请款明细", "Detalle de solicitudes de pago de tesorería")}</h1>
-            <span>{t("内网归档工作台", "Centro interno de pagos y archivo")}</span>
-          </div>
-        </div>
-        {loggedOut && <p role="status">{t("已退出登录", "Sesión cerrada")}</p>}
-        {ssoError && <p className="error-text" role="alert">{t(...(ssoErrorLabels[ssoError] || ["SSO 登录失败，请重新登录", "El acceso con SSO falló; inténtelo de nuevo"]))}</p>}
-        {configError && <p className="error-text" role="alert">{configError}</p>}
-        {authMode !== "local" && (
-          <button className="primary-button" type="button" onClick={() => window.location.assign("/api/auth/eims/start")}>
-            <Shield size={16} />{t("使用 EIMS 登录", "Iniciar sesión con EIMS")}
-          </button>
-        )}
-        {authMode !== "eims" && <><label>
-          {t("账号", "Usuario")}
-          <input
-            value={username}
-            name="cashier-username"
-            autoComplete="off"
-            autoFocus
-            onChange={(event) => setUsername(event.target.value)}
-          />
-        </label>
-        <label>
-          {t("密码", "Contraseña")}
-          <input
-            type="password"
-            value={password}
-            name="cashier-password"
-            autoComplete="new-password"
-            onChange={(event) => setPassword(event.target.value)}
-          />
-        </label>
-        {error && <p className="error-text">{error}</p>}
-        <button className="primary-button" type="submit">
-          <Shield size={16} />
-          {t("登录", "Iniciar sesión")}
-        </button>
-        </>}
-      </form>
-    </main>
-  );
 }
 
 function GlobalFeedback({
@@ -6276,9 +6180,12 @@ function SheetPermissionPicker({
 }
 
 function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (message: string) => void }) {
+  const { t } = useLanguage();
+  const accountIdLabel = authMode === "eims" ? t("绑定 ID", "ID de vinculación") : t("账号 ID", "ID de cuenta");
   type UserForm = {
     username: string;
     password: string;
+    dingtalk_user_id: string;
     role: UserRole;
     display_name: string;
     active: boolean;
@@ -6289,6 +6196,7 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
   };
   type UserDraft = {
     display_name: string;
+    dingtalk_user_id: string;
     role: UserRole;
     active: boolean;
     password: string;
@@ -6297,11 +6205,12 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
     mexico_access_scope: MexicoAccessScope;
     mexico_identity_name: string;
   };
-  const [users, setUsers] = useState<User[]>([]);
+  const [users, setUsers] = useState<AdminUser[]>([]);
   const [availableSheetGroups, setAvailableSheetGroups] = useState<string[]>([]);
   const emptyUserForm = (): UserForm => ({
     username: "",
     password: authMode === "eims" ? "" : "Yuewei123",
+    dingtalk_user_id: "",
     role: "business",
     display_name: "",
     active: true,
@@ -6336,12 +6245,10 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
     });
   }, [users, userQuery]);
 
-  async function load() {
-    const userRes = await api.users();
-    setUsers(userRes.users);
-    setAvailableSheetGroups(userRes.available_sheet_groups || []);
-    setUserDrafts(Object.fromEntries(userRes.users.map((item) => [item.id, {
+  function draftForUser(item: AdminUser): UserDraft {
+    return {
       display_name: item.display_name,
+      dingtalk_user_id: item.dingtalk_user_id || "",
       role: item.role,
       active: item.active,
       password: "",
@@ -6349,7 +6256,14 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
       sheet_group_changes: {},
       mexico_access_scope: item.mexico_access_scope,
       mexico_identity_name: item.mexico_identity_name || "",
-    }])));
+    };
+  }
+
+  async function load() {
+    const userRes = await api.users();
+    setUsers(userRes.users);
+    setAvailableSheetGroups(userRes.available_sheet_groups || []);
+    setUserDrafts(Object.fromEntries(userRes.users.map((item) => [item.id, draftForUser(item)])));
   }
 
   useEffect(() => {
@@ -6395,6 +6309,7 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
       await api.createUser({
         ...userForm,
         ...(authMode === "eims" ? { password: undefined } : {}),
+        dingtalk_user_id: authMode === "hybrid" ? userForm.dingtalk_user_id.trim() || null : undefined,
         username,
         display_name: displayName,
         sheet_permissions: userForm.role === "business" ? userForm.sheet_permissions : [],
@@ -6418,7 +6333,7 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
     setUserDrafts({ ...userDrafts, [id]: { ...current, ...patch } });
   }
 
-  async function saveUser(item: User) {
+  async function saveUser(item: AdminUser) {
     const draft = userDrafts[item.id];
     if (!draft) return;
     const mexicoIdentityName = draft.mexico_identity_name.trim();
@@ -6426,8 +6341,10 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
       setMessage("仅本人参与权限必须填写钉钉审批姓名");
       return;
     }
-    await api.updateUser(item.id, {
+    const dingtalkUserId = draft.dingtalk_user_id.trim() || null;
+    const result = await api.updateUser(item.id, {
       display_name: draft.display_name,
+      ...(authMode === "hybrid" && dingtalkUserId !== (item.dingtalk_user_id || null) ? { dingtalk_user_id: dingtalkUserId } : {}),
       role: draft.role,
       active: draft.active,
       ...(draft.role === "business" ? sheetPermissionPatch(item.sheet_permissions || [], draft.sheet_permissions, draft.sheet_group_changes) : {}),
@@ -6435,6 +6352,10 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
       mexico_identity_name: draft.mexico_access_scope === "none" ? null : mexicoIdentityName || null,
       ...(draft.password ? { password: draft.password } : {}),
     });
+    if (result.session_revoked) {
+      window.location.replace("/?logged_out=binding_changed");
+      return;
+    }
     await load();
     setMessage(draft.password ? "用户已保存，密码已修改" : "用户已保存");
   }
@@ -6481,32 +6402,30 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
         </div>
         <div className="table-wrap">
           <table className="data-table">
-            <thead><tr><th>绑定 ID</th><th>账号</th><th>姓名</th><th>角色</th><th>Sheet 权限</th><th>墨西哥审批权限</th><th>钉钉审批姓名</th><th>状态</th>{authMode !== "eims" && <th>修改密码</th>}<th>操作</th></tr></thead>
+            <thead><tr><th>{accountIdLabel}</th><th>账号</th><th>姓名</th>{authMode === "hybrid" && <th>钉钉员工 UserID</th>}<th>角色</th><th>Sheet 权限</th><th>墨西哥审批权限</th><th>钉钉审批姓名</th><th>状态</th>{authMode !== "eims" && <th>修改密码</th>}<th>操作</th></tr></thead>
             <tbody>
               {visibleUsers.map((item) => {
-                const draft = userDrafts[item.id] || {
-                  display_name: item.display_name,
-                  role: item.role,
-                  active: item.active,
-                  password: "",
-                  sheet_permissions: item.sheet_permissions || [],
-                  sheet_group_changes: {},
-                  mexico_access_scope: item.mexico_access_scope,
-                  mexico_identity_name: item.mexico_identity_name || "",
-                };
+                const draft = userDrafts[item.id] || draftForUser(item);
                 return (
                   <tr key={item.id}>
-                    <td><button className="ghost-button" type="button" title="复制 EIMS 绑定 ID" onClick={() => {
+                    <td><button className="ghost-button" type="button" title={authMode === "eims" ? "复制 EIMS 绑定 ID" : "复制账号 ID"} onClick={() => {
+                      const idMessage = `${accountIdLabel} ${item.id}`;
                       if (!navigator.clipboard?.writeText) {
-                        setMessage(`绑定 ID：${item.id}`);
+                        setMessage(idMessage);
                         return;
                       }
                       navigator.clipboard.writeText(String(item.id))
-                        .then(() => setMessage(`已复制绑定 ID：${item.id}`))
-                        .catch(() => setMessage(`绑定 ID：${item.id}`));
+                        .then(() => setMessage(`${t("已复制", "Copiado")} · ${idMessage}`))
+                        .catch(() => setMessage(idMessage));
                     }}>{item.id}</button></td>
                     <td>{item.username}</td>
                     <td><input value={draft.display_name} onChange={(event) => updateUserDraft(item.id, { display_name: event.target.value })} /></td>
+                    {authMode === "hybrid" && <td><input
+                      aria-label="钉钉员工 UserID"
+                      placeholder="未绑定"
+                      value={draft.dingtalk_user_id}
+                      onChange={(event) => updateUserDraft(item.id, { dingtalk_user_id: event.target.value })}
+                    /></td>}
                     <td>
                       <select value={draft.role} onChange={(event) => updateUserDraft(item.id, { role: event.target.value as UserRole })}>
                         {Object.entries(roleLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -6557,7 +6476,7 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
                     </td>
                     {authMode !== "eims" && <td><input type="password" placeholder="输入新密码，留空不改" value={draft.password} onChange={(event) => updateUserDraft(item.id, { password: event.target.value })} /></td>}
                     <td className="table-actions">
-                      <button className="ghost-button" type="button" onClick={() => saveUser(item)}>保存</button>
+                      <button className="ghost-button" type="button" onClick={() => saveUser(item).catch((error) => setMessage((error as Error).message))}>保存</button>
                       {authMode !== "eims" && <button className="ghost-button" type="button" onClick={() => resetPassword(item)}>重置密码</button>}
                       <button className="ghost-button" type="button" onClick={() => toggleUserActive(item)}>{item.active ? "停用" : "启用"}</button>
                       <button className="ghost-button danger-button" type="button" onClick={() => deleteUser(item)}>删除</button>
@@ -6594,6 +6513,16 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
                 disabled={creatingUser}
               />
             </label>
+            {authMode === "hybrid" && <label>
+              钉钉员工 UserID
+              <input
+                autoComplete="off"
+                placeholder="选填"
+                value={userForm.dingtalk_user_id}
+                onChange={(event) => setUserForm({ ...userForm, dingtalk_user_id: event.target.value })}
+                disabled={creatingUser}
+              />
+            </label>}
             {authMode !== "eims" && <label>
               初始密码
               <input

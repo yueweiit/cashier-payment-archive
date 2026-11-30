@@ -133,6 +133,7 @@ def test_eims_start_retires_previous_local_session_even_if_login_fails(sso_clien
     assert client.post("/api/auth/login", json={"username": username, "password": "unused-secret"}).status_code == 200
     old_token = client.cookies.get("session")
 
+    monkeypatch.setenv("PAYMENT_AUTH_MODE", "eims")
     state = start_login(client, gateway)
     assert client.cookies.get("session") is None
     assert client.get("/api/me").status_code == 401
@@ -156,6 +157,7 @@ def test_eims_start_retires_previous_session_when_provider_is_unavailable(sso_cl
         raise eims_sso.SsoError("provider_unavailable")
 
     monkeypatch.setattr("backend.app.main.discover", unavailable)
+    monkeypatch.setenv("PAYMENT_AUTH_MODE", "eims")
     response = client.get("/api/auth/eims/start", follow_redirects=False)
     assert response.headers["location"] == "/?sso_error=provider_unavailable"
     assert client.cookies.get("session") is None
@@ -224,7 +226,7 @@ def test_eims_only_disables_password_login_and_expires_sessions(sso_client):
     assert client.get("/api/me").status_code == 401
 
 
-def test_hybrid_rotates_local_session_and_mode_switch_rejects_wrong_source(sso_client, monkeypatch):
+def test_mode_switch_rotates_session_and_rejects_wrong_source(sso_client, monkeypatch):
     client, gateway, user_id = sso_client
     with connect() as conn:
         username = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()["username"]
@@ -234,11 +236,12 @@ def test_hybrid_rotates_local_session_and_mode_switch_rejects_wrong_source(sso_c
     local_token = client.cookies.get("session")
     monkeypatch.setenv("PAYMENT_AUTH_MODE", "eims")
     assert client.get("/api/me").status_code == 401
-    monkeypatch.setenv("PAYMENT_AUTH_MODE", "hybrid")
     assert finish_login(client, start_login(client, gateway)).status_code == 303
     assert client.cookies.get("session") != local_token
     with connect() as conn:
         assert conn.execute("SELECT 1 FROM sessions WHERE token = ?", (local_token,)).fetchone() is None
+    monkeypatch.setenv("PAYMENT_AUTH_MODE", "hybrid")
+    assert client.get("/api/me").status_code == 401
     monkeypatch.setenv("PAYMENT_AUTH_MODE", "local")
     assert client.get("/api/me").status_code == 401
 

@@ -395,6 +395,46 @@ def test_sqlite_concurrency_pragmas_and_version_columns_are_enabled():
                 assert "version" in columns
 
 
+def test_admin_manages_unique_dingtalk_login_bindings():
+    with TestClient(app) as admin, TestClient(app) as employee:
+        login(admin)
+        account = {
+            "username": "dingtalk-binding-test", "password": "password123",
+            "role": "business", "display_name": "测试员工", "sheet_permissions": ["悦为智能"],
+            "dingtalk_user_id": " emp-001 ",
+        }
+        created = admin.post("/api/admin/users", json=account).json()["user"]
+        assert created["dingtalk_user_id"] == "emp-001"
+        url = f"/api/admin/users/{created['id']}"
+        login(employee, account["username"], account["password"])
+        assert employee.patch(url, json={"dingtalk_user_id": "emp-002"}).status_code == 403
+        duplicate = {**account, "username": "duplicate-dingtalk-binding"}
+        assert admin.post("/api/admin/users", json=duplicate).status_code == 409
+        assert admin.patch("/api/admin/users/1", json={"dingtalk_user_id": "emp-001"}).status_code == 409
+        assert admin.patch(url, json={"display_name": "已核实员工"}).json()["user"]["dingtalk_user_id"] == "emp-001"
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO sessions(token,user_id,created_at,auth_source) VALUES ('binding-session',?,?,'dingtalk')",
+                (created["id"], now_iso()),
+            )
+        cleared = admin.patch(url, json={"dingtalk_user_id": " "}).json()["user"]
+        assert cleared["dingtalk_user_id"] is None
+        assert cleared["sheet_permissions"] == created["sheet_permissions"]
+        with connect() as conn:
+            assert not conn.execute("SELECT 1 FROM sessions WHERE token='binding-session'").fetchone()
+            audit = conn.execute(
+                "SELECT old_value_json, new_value_json FROM audit_logs WHERE action='user.update' AND entity_id=? ORDER BY id DESC LIMIT 1",
+                (created["id"],),
+            ).fetchone()
+            assert json.loads(audit["old_value_json"])["dingtalk_user_id"] == "emp-001"
+            assert json.loads(audit["new_value_json"])["dingtalk_user_id"] is None
+        assert employee.get("/api/me").status_code == 200
+        rebound = admin.post("/api/admin/users", json=duplicate).json()["user"]
+        assert rebound["dingtalk_user_id"] == "emp-001"
+        assert admin.delete(f"/api/admin/users/{rebound['id']}").status_code == 200
+        assert admin.patch(url, json={"dingtalk_user_id": "emp-001"}).status_code == 200
+
+
 def test_mexico_user_access_schema_and_admin_validation():
     username = f"mexico-access-{uuid.uuid4().hex}"
     with TestClient(app) as admin_client:

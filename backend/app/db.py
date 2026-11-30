@@ -117,6 +117,7 @@ def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS sso_transactions (
                 flow_id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL DEFAULT 'eims',
                 kind TEXT NOT NULL CHECK(kind IN ('login', 'logout')),
                 state TEXT NOT NULL,
                 code_verifier TEXT,
@@ -433,6 +434,11 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "users", "deleted_by", "INTEGER REFERENCES users(id)")
     ensure_column(conn, "users", "mexico_access_scope", "TEXT NOT NULL DEFAULT 'none'")
     ensure_column(conn, "users", "mexico_identity_name", "TEXT")
+    ensure_column(conn, "users", "dingtalk_user_id", "TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_dingtalk_user_id "
+        "ON users(dingtalk_user_id) WHERE deleted_at IS NULL AND dingtalk_user_id IS NOT NULL"
+    )
     ensure_column(conn, "sessions", "expires_at", "TEXT")
     ensure_column(conn, "sessions", "auth_source", "TEXT NOT NULL DEFAULT 'local'")
     ensure_column(conn, "sessions", "eims_sub", "TEXT")
@@ -449,6 +455,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sso_transactions_expires_at ON sso_transactions(expires_at)")
+    ensure_column(conn, "sso_transactions", "provider", "TEXT NOT NULL DEFAULT 'eims'")
     for session in conn.execute("SELECT token, created_at FROM sessions WHERE expires_at IS NULL").fetchall():
         try:
             created_at = datetime.fromisoformat(session["created_at"])

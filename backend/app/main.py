@@ -155,10 +155,10 @@ from .employee_departments import (
     request_applicant_identity,
     resolve_employee_department,
 )
+from . import dingtalk_sso
 from .eims_sso import (
     FLOW_COOKIE_PATH,
     FLOW_TTL_SECONDS,
-    LOGIN_COOKIE,
     LOGOUT_COOKIE,
     SsoError,
     auth_mode,
@@ -431,6 +431,7 @@ class UserIn(BaseModel):
     sheet_group_changes: Dict[str, bool] = Field(default_factory=dict)
     mexico_access_scope: str = "none"
     mexico_identity_name: Optional[str] = None
+    dingtalk_user_id: Optional[str] = None
 
 
 class UserPatch(BaseModel):
@@ -442,6 +443,7 @@ class UserPatch(BaseModel):
     sheet_group_changes: Optional[Dict[str, bool]] = None
     mexico_access_scope: Optional[str] = None
     mexico_identity_name: Optional[str] = None
+    dingtalk_user_id: Optional[str] = None
 
 
 class DictionaryIn(BaseModel):
@@ -748,6 +750,7 @@ def sheet_permission_display_groups(conn) -> Dict[str, set[str]]:
 
 def admin_user_public(conn, row, groups_by_source: Dict[str, set[str]]) -> Dict[str, Any]:
     user = user_public_with_permissions(conn, row)
+    user["dingtalk_user_id"] = row["dingtalk_user_id"]
     overrides = load_user_sheet_group_overrides(conn, int(user["id"]))
     legacy_groups: set[str] = set()
     unmapped = []
@@ -823,8 +826,8 @@ def current_user(request: Request) -> Dict[str, Any]:
             """,
             (token, now_iso()),
         ).fetchone()
-    mode = auth_mode()
-    if not row or (mode == "eims" and row["session_auth_source"] != "eims") or (mode == "local" and row["session_auth_source"] != "local"):
+    sources = {"eims": {"eims"}, "hybrid": {"dingtalk", "local"}, "local": {"local"}}
+    if not row or row["session_auth_source"] not in sources[auth_mode()]:
         raise HTTPException(status_code=401, detail="登录已失效")
     return row_to_dict(row)
 
@@ -1225,7 +1228,7 @@ def ensure_can_change_user(conn, target, actor: Dict[str, Any], updates: Dict[st
 
 @app.on_event("startup")
 def startup() -> None:
-    if auth_mode() != "local":
+    if auth_mode() == "eims":
         eims_settings()
     init_db()
     (DATA_DIR / "uploads").mkdir(parents=True, exist_ok=True)
@@ -1243,12 +1246,22 @@ def session_expires_at() -> str:
     return (datetime.now() + timedelta(hours=12)).isoformat(timespec="microseconds")
 
 
-def sso_error_redirect(code: str) -> RedirectResponse:
-    response = RedirectResponse(url=f"/?sso_error={quote(code)}", status_code=303)
-    response.delete_cookie(LOGIN_COOKIE, path=FLOW_COOKIE_PATH)
+def sso_redirect(url: str, status_code: int = 303) -> RedirectResponse:
+    response = RedirectResponse(url=url, status_code=status_code)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+def finish_sso_redirect(provider: str, error: str | None = None) -> RedirectResponse:
+    response = sso_redirect(f"/?sso_error={quote(error)}" if error else "/")
+    response.delete_cookie(f"{provider}_login_flow", path=f"/api/auth/{provider}")
+    return response
+
+
+def require_login_provider(provider: str) -> None:
+    if provider != {"eims": "eims", "hybrid": "dingtalk"}.get(auth_mode()):
+        raise HTTPException(status_code=404, detail="SSO 未启用")
 
 
 @app.get("/api/auth/config")
@@ -1257,90 +1270,111 @@ def auth_config(response: Response) -> Dict[str, str]:
     return {"mode": auth_mode()}
 
 
-@app.get("/api/auth/eims/start")
-def eims_login_start(request: Request) -> RedirectResponse:
-    if auth_mode() == "local":
-        raise HTTPException(status_code=404, detail="SSO 未启用")
+@app.get("/api/auth/{provider}/start")
+def sso_login_start(provider: str, request: Request) -> RedirectResponse:
+    require_login_provider(provider)
     old_token = request.cookies.get("session")
     if old_token:
         with connect() as conn:
             conn.execute("DELETE FROM sessions WHERE token = ?", (old_token,))
     try:
-        config = eims_settings()
-        endpoints = discover(config)
+        if provider == "dingtalk":
+            config = dingtalk_sso.settings()
+        else:
+            config = eims_settings()
+            endpoints = discover(config)
+        with connect() as conn:
+            flow = create_flow(conn, "login", provider)
+        location = (dingtalk_sso.authorize_url(config, flow.state) if provider == "dingtalk"
+                    else authorize_url(config, endpoints, flow))
+        response = sso_redirect(location, 302)
+        response.set_cookie(
+            f"{provider}_login_flow", flow.flow_id, max_age=FLOW_TTL_SECONDS, httponly=True,
+            secure=config.secure_cookies, samesite="lax", path=f"/api/auth/{provider}",
+        )
     except SsoError as exc:
-        response = sso_error_redirect(exc.code)
-        response.delete_cookie("session")
-        return response
-    with connect() as conn:
-        flow = create_flow(conn, "login")
-    response = RedirectResponse(url=authorize_url(config, endpoints, flow), status_code=302)
-    response.set_cookie(
-        LOGIN_COOKIE, flow.flow_id, max_age=FLOW_TTL_SECONDS, httponly=True,
-        secure=config.secure_cookies, samesite="lax", path=FLOW_COOKIE_PATH,
-    )
+        response = finish_sso_redirect(provider, exc.code)
     response.delete_cookie("session")
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
-@app.get("/api/auth/eims/callback")
-def eims_login_callback(
+def eims_account_binding(identity: dict[str, Any]) -> int:
+    app_user_id = identity.get("app_user_id")
+    if not isinstance(app_user_id, str) or not app_user_id:
+        raise SsoError("binding_missing")
+    if len(app_user_id) > 19 or not app_user_id.isascii() or not app_user_id.isdigit() or str(int(app_user_id)) != app_user_id:
+        raise SsoError("invalid_binding")
+    local_id = int(app_user_id)
+    if local_id > 2**63 - 1:
+        raise SsoError("invalid_binding")
+    return local_id
+
+
+@app.get("/api/auth/{provider}/callback")
+def sso_login_callback(
+    provider: str,
     request: Request,
     code: Optional[str] = None,
+    auth_code: Optional[str] = Query(default=None, alias="authCode"),
     state: Optional[str] = None,
     error: Optional[str] = None,
 ) -> RedirectResponse:
-    if auth_mode() == "local":
-        raise HTTPException(status_code=404, detail="SSO 未启用")
+    require_login_provider(provider)
     try:
         with connect() as conn:
-            flow = consume_flow(conn, "login", request.cookies.get(LOGIN_COOKIE), state)
+            flow = consume_flow(conn, "login", request.cookies.get(f"{provider}_login_flow"), state, provider)
         if error:
             raise SsoError("access_denied" if error == "access_denied" else "authorization_failed")
-        if not code or not flow.code_verifier:
+        if provider == "dingtalk" and auth_code:
+            if code and code != auth_code:
+                raise SsoError("authorization_failed")
+            code = auth_code
+        if not code:
             raise SsoError("authorization_failed")
-        config = eims_settings()
-        endpoints = discover(config)
-        identity = userinfo_for_code(config, endpoints, code, flow.code_verifier)
-        app_user_id = identity.get("app_user_id")
-        if not isinstance(app_user_id, str) or not app_user_id:
-            raise SsoError("binding_missing")
-        if not app_user_id.isascii() or not app_user_id.isdigit() or str(int(app_user_id)) != app_user_id:
-            raise SsoError("invalid_binding")
-        local_id = int(app_user_id)
-        if local_id > 2**63 - 1:
-            raise SsoError("invalid_binding")
+
+        if provider == "dingtalk":
+            config = dingtalk_sso.settings()
+            employee_id = dingtalk_sso.employee_id_for_code(config, code)
+            lookup = "SELECT * FROM users WHERE dingtalk_user_id = ? AND deleted_at IS NULL"
+            binding = employee_id
+            audit_identity = {"dingtalk_user_id": employee_id}
+        else:
+            if not flow.code_verifier:
+                raise SsoError("authorization_failed")
+            config = eims_settings()
+            identity = userinfo_for_code(config, discover(config), code, flow.code_verifier)
+            lookup = "SELECT * FROM users WHERE id = ?"
+            binding = eims_account_binding(identity)
+            audit_identity = {"eims_sub": identity["sub"]}
+
         with connect() as conn:
-            row = conn.execute("SELECT * FROM users WHERE id = ?", (local_id,)).fetchone()
+            # Serialize issuing a session with an administrator changing its binding.
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(lookup, (binding,)).fetchone()
             if not row:
-                raise SsoError("account_missing")
+                raise SsoError("dingtalk_binding_missing" if provider == "dingtalk" else "account_missing")
             if not row["active"] or row["deleted_at"]:
                 raise SsoError("account_disabled")
+            local_id = row["id"]
             old_token = request.cookies.get("session")
             if old_token:
                 conn.execute("DELETE FROM sessions WHERE token = ?", (old_token,))
             token = new_session_token()
             conn.execute(
-                "INSERT INTO sessions (token, user_id, created_at, expires_at, auth_source, eims_sub) VALUES (?, ?, ?, ?, 'eims', ?)",
-                (token, local_id, now_iso(), session_expires_at(), identity["sub"]),
+                "INSERT INTO sessions (token, user_id, created_at, expires_at, auth_source, eims_sub) VALUES (?, ?, ?, ?, ?, ?)",
+                (token, local_id, now_iso(), session_expires_at(), provider, audit_identity.get("eims_sub")),
             )
-            write_audit(conn, local_id, "auth.eims_login", "user", local_id, new_value={"eims_sub": identity["sub"]})
+            write_audit(conn, local_id, f"auth.{provider}_login", "user", local_id, new_value=audit_identity)
     except SsoError as exc:
-        return sso_error_redirect(exc.code)
-    response = RedirectResponse(url="/", status_code=303)
+        return finish_sso_redirect(provider, exc.code)
+    response = finish_sso_redirect(provider)
     response.set_cookie("session", token, httponly=True, secure=config.secure_cookies, samesite="lax", max_age=60 * 60 * 12)
-    response.delete_cookie(LOGIN_COOKIE, path=FLOW_COOKIE_PATH)
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
 @app.get("/api/auth/eims/logout/callback")
 def eims_logout_callback(request: Request, state: Optional[str] = None) -> RedirectResponse:
-    if auth_mode() == "local":
-        raise HTTPException(status_code=404, detail="SSO 未启用")
+    require_login_provider("eims")
     try:
         with connect() as conn:
             consume_flow(conn, "logout", request.cookies.get(LOGOUT_COOKIE), state)
@@ -1384,7 +1418,7 @@ def logout(request: Request, response: Response) -> Dict[str, Any]:
             conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
     response.delete_cookie("session")
     result: Dict[str, Any] = {"status": "ok"}
-    if auth_source == "eims" and auth_mode() != "local":
+    if auth_source == "eims" and auth_mode() == "eims":
         try:
             config = eims_settings()
             endpoints = discover(config)
@@ -8614,6 +8648,18 @@ def list_users(user: Dict[str, Any] = Depends(require_roles(*GENERAL_MANAGER_ROL
     return {"users": public_users, "available_sheets": sheets, "available_sheet_groups": list(DINGTALK_WORKBENCH_SHEETS)}
 
 
+@contextmanager
+def user_identity_conflicts():
+    try:
+        yield
+    except sqlite3.IntegrityError as exc:
+        if "UNIQUE constraint failed: users.dingtalk_user_id" in str(exc):
+            raise HTTPException(status_code=409, detail="该钉钉员工 UserID 已绑定其他账号") from exc
+        if "UNIQUE constraint failed: users.username" in str(exc):
+            raise HTTPException(status_code=400, detail="账号已存在") from exc
+        raise
+
+
 @app.post("/api/admin/users")
 def create_user(payload: UserIn, user: Dict[str, Any] = Depends(require_roles(*GENERAL_MANAGER_ROLES))) -> Dict[str, Any]:
     validate_user_role(payload.role)
@@ -8628,14 +8674,14 @@ def create_user(payload: UserIn, user: Dict[str, Any] = Depends(require_roles(*G
         raise HTTPException(status_code=400, detail="初始密码不能为空")
     initial_password = secrets.token_urlsafe(32) if mode == "eims" else str(payload.password)
     with connect() as conn:
-        try:
+        with user_identity_conflicts():
             cursor = conn.execute(
                 """
                 INSERT INTO users (
                     username, password_hash, role, display_name, active,
-                    mexico_access_scope, mexico_identity_name, created_at
+                    mexico_access_scope, mexico_identity_name, dingtalk_user_id, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload.username.strip(),
@@ -8645,13 +8691,10 @@ def create_user(payload: UserIn, user: Dict[str, Any] = Depends(require_roles(*G
                     int(payload.active),
                     mexico_access_scope,
                     mexico_identity_name,
+                    (payload.dingtalk_user_id or "").strip() or None,
                     now_iso(),
                 ),
             )
-        except Exception as exc:
-            if "UNIQUE" in str(exc).upper():
-                raise HTTPException(status_code=400, detail="账号已存在") from exc
-            raise
         replace_user_sheet_permissions(
             conn,
             int(cursor.lastrowid),
@@ -8672,6 +8715,8 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
     updates = payload.dict(exclude_unset=True)
     sheet_permissions = updates.pop("sheet_permissions", None)
     sheet_group_changes = updates.pop("sheet_group_changes", None) or {}
+    if "dingtalk_user_id" in updates:
+        updates["dingtalk_user_id"] = (updates["dingtalk_user_id"] or "").strip() or None
     if "password" in updates:
         password = updates.pop("password")
         if password:
@@ -8689,8 +8734,10 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
         "active",
         "mexico_access_scope",
         "mexico_identity_name",
+        "dingtalk_user_id",
     }
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         old = conn.execute("SELECT * FROM users WHERE id = ? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not old:
             raise HTTPException(status_code=404, detail="用户不存在")
@@ -8705,15 +8752,20 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
         if not columns and sheet_permissions is None and not sheet_group_changes:
             raise HTTPException(status_code=400, detail="没有需要更新的字段")
         old_public = user_public_with_permissions(conn, old)
+        old_public["dingtalk_user_id"] = old["dingtalk_user_id"]
         old_public["sheet_group_overrides"] = load_user_sheet_group_overrides(conn, user_id)
         ensure_can_change_user(conn, old, user, updates)
         if "display_name" in updates:
             updates["display_name"] = str(updates["display_name"]).strip()
         if columns:
-            conn.execute(
-                f"UPDATE users SET {', '.join(f'{col} = ?' for col in columns)} WHERE id = ?",
-                [updates[col] for col in columns] + [user_id],
-            )
+            with user_identity_conflicts():
+                conn.execute(
+                    f"UPDATE users SET {', '.join(f'{col} = ?' for col in columns)} WHERE id = ?",
+                    [updates[col] for col in columns] + [user_id],
+                )
+        binding_changed = "dingtalk_user_id" in updates and updates["dingtalk_user_id"] != old["dingtalk_user_id"]
+        if binding_changed:
+            conn.execute("DELETE FROM sessions WHERE user_id = ? AND auth_source = 'dingtalk'", (user_id,))
         if sheet_permissions is not None:
             replace_user_sheet_permissions(conn, user_id, sheet_permissions, int(user["id"]))
         if sheet_group_changes:
@@ -8731,7 +8783,10 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
         elif "active" in updates and old["active"] != updates["active"]:
             action = "user.activate" if updates["active"] else "user.deactivate"
         write_audit(conn, user["id"], action, "user", user_id, old_value=old_public, new_value=audit_new_value)
-    return {"user": {**public_user, **({"password_reset": True} if "password_hash" in updates else {})}}
+    result = {"user": {**public_user, **({"password_reset": True} if "password_hash" in updates else {})}}
+    if binding_changed and user["id"] == user_id and user["session_auth_source"] == "dingtalk":
+        result["session_revoked"] = True
+    return result
 
 
 @app.post("/api/admin/users/{user_id}/reset-password")

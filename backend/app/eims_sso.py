@@ -80,16 +80,21 @@ def settings() -> SsoSettings:
     public_base_url = os.environ.get("PAYMENT_PUBLIC_BASE_URL", "").strip().rstrip("/")
     if not all((issuer, client_id, client_secret, public_base_url)):
         raise SsoError("not_configured")
-    allow_http = os.environ.get("PAYMENT_SSO_ALLOW_HTTP", "").strip() == "1"
     for address in (issuer, public_base_url):
-        parsed = urlsplit(address)
-        if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise SsoError("invalid_configuration")
-        if parsed.path not in {"", "/"}:
-            raise SsoError("invalid_configuration")
-        if parsed.scheme != "https" and not (allow_http and parsed.scheme == "http"):
-            raise SsoError("invalid_configuration")
+        validate_origin(address)
     return SsoSettings(issuer, client_id, client_secret, public_base_url, urlsplit(public_base_url).scheme == "https")
+
+
+def validate_origin(address: str) -> None:
+    try:
+        parsed = urlsplit(address)
+        valid = parsed.hostname and not (parsed.username or parsed.password or parsed.query or parsed.fragment)
+        secure = parsed.scheme == "https" or (parsed.scheme == "http" and os.getenv("PAYMENT_SSO_ALLOW_HTTP", "").strip() == "1")
+        if valid and secure and parsed.path in {"", "/"}:
+            return
+    except ValueError:
+        pass
+    raise SsoError("invalid_configuration")
 
 
 def _provider_url(value: Any, issuer: str) -> str:
@@ -125,31 +130,31 @@ def discover(config: SsoSettings) -> SsoEndpoints:
     )
 
 
-def create_flow(conn: sqlite3.Connection, kind: str) -> SsoFlow:
+def create_flow(conn: sqlite3.Connection, kind: str, provider: str = "eims") -> SsoFlow:
     if kind not in {"login", "logout"}:
         raise ValueError("invalid SSO flow kind")
     flow = SsoFlow(
         flow_id=secrets.token_urlsafe(32),
         state=secrets.token_urlsafe(32),
-        code_verifier=secrets.token_urlsafe(64) if kind == "login" else None,
+        code_verifier=secrets.token_urlsafe(64) if (kind, provider) == ("login", "eims") else None,
     )
     conn.execute("DELETE FROM sso_transactions WHERE expires_at <= ?", (int(time()),))
     conn.execute(
         """
-        INSERT INTO sso_transactions (flow_id, kind, state, code_verifier, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO sso_transactions (flow_id, kind, state, code_verifier, created_at, expires_at, provider)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (flow.flow_id, kind, flow.state, flow.code_verifier, now_iso(), int(time()) + FLOW_TTL_SECONDS),
+        (flow.flow_id, kind, flow.state, flow.code_verifier, now_iso(), int(time()) + FLOW_TTL_SECONDS, provider),
     )
     return flow
 
 
-def consume_flow(conn: sqlite3.Connection, kind: str, flow_id: str | None, state: str | None) -> SsoFlow:
-    if not flow_id or not state:
+def consume_flow(conn: sqlite3.Connection, kind: str, flow_id: str | None, state: str | None, provider: str = "eims") -> SsoFlow:
+    if not flow_id or not state or not state.isascii():
         raise SsoError("invalid_state")
     row = conn.execute(
-        "SELECT state, code_verifier, expires_at FROM sso_transactions WHERE flow_id = ? AND kind = ?",
-        (flow_id, kind),
+        "SELECT state, code_verifier, expires_at FROM sso_transactions WHERE flow_id = ? AND kind = ? AND provider = ?",
+        (flow_id, kind, provider),
     ).fetchone()
     if not row or int(row["expires_at"]) <= int(time()) or not hmac.compare_digest(row["state"], state):
         raise SsoError("invalid_state")

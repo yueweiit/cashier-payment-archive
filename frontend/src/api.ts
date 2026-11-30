@@ -29,6 +29,8 @@ export type User = {
   mexico_identity_name: string | null;
 };
 
+export type AdminUser = User & { dingtalk_user_id: string | null };
+
 export type MexicoTrackingView = "pending" | "history" | "review";
 export type MexicoWarningLevel = "normal" | "yellow" | "red";
 
@@ -826,6 +828,7 @@ export type BatchSnapshot = {
 export type UserPayload = {
   username: string;
   password?: string;
+  dingtalk_user_id?: string | null;
   role: UserRole;
   display_name: string;
   active: boolean;
@@ -834,9 +837,9 @@ export type UserPayload = {
   mexico_access_scope: MexicoAccessScope;
   mexico_identity_name: string | null;
 };
-export type UserUpdatePayload = Partial<Pick<User,
+export type UserUpdatePayload = Partial<Pick<AdminUser,
   "role" | "display_name" | "active" | "sheet_permissions" |
-  "mexico_access_scope" | "mexico_identity_name"
+  "mexico_access_scope" | "mexico_identity_name" | "dingtalk_user_id"
 >> & { password?: string; sheet_group_changes?: Record<string, boolean> };
 export type ChangePasswordPayload = {
   current_password: string;
@@ -1191,11 +1194,11 @@ export const api = {
     request<{ dictionary: Dictionary }>("/api/admin/dictionaries", { method: "POST", body: JSON.stringify(payload) }),
   updateDictionary: (id: number, payload: Partial<Dictionary>) =>
     request<{ dictionary: Dictionary }>(`/api/admin/dictionaries/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
-  users: () => request<{ users: User[]; available_sheets: string[]; available_sheet_groups?: string[] }>("/api/admin/users"),
+  users: () => request<{ users: AdminUser[]; available_sheets: string[]; available_sheet_groups?: string[] }>("/api/admin/users"),
   createUser: (payload: UserPayload) =>
     request<{ user: User }>("/api/admin/users", { method: "POST", body: JSON.stringify(payload) }),
   updateUser: (id: number, payload: UserUpdatePayload) =>
-    request<{ user: User }>(`/api/admin/users/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
+    request<{ user: User; session_revoked?: boolean }>(`/api/admin/users/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
   resetUserPassword: (id: number) => request<{ user: User; password: string }>(`/api/admin/users/${id}/reset-password`, { method: "POST" }),
   deleteUser: (id: number) => request<{ status: string }>(`/api/admin/users/${id}`, { method: "DELETE" }),
 };
