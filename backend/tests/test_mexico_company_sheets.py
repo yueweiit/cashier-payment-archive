@@ -96,6 +96,23 @@ def test_first_data_seeds_resolved_company_labels_once_and_later_names_wait(conn
     assert detail(conn, "mx-4")["company_sheet_id"] == new_sheet["id"]
 
 
+def test_seed_separates_recognized_subsidiaries_from_applicant_departments(conn):
+    department = "DC 分拣中心Centro de Distribución"
+    moldes = "YW MOLDES MX模具"
+    print_shop = "UV IMPRESION MX彩印"
+    tracking.cache_mexico_discovery_candidates(conn, [
+        approval("department-only", department, applicant_department=department),
+        approval("moldes", moldes, applicant_department=moldes),
+        approval("printing", print_shop, applicant_department=print_shop),
+    ])
+
+    sheets = catalog(conn, can_manage=True)
+    assert set(sheets) == {"待归组", "YW MOLDES MX", "UV IMPRESION MX"}
+    assert detail(conn, "department-only")["company_sheet_id"] == 0
+    assert detail(conn, "moldes")["company_sheet_id"] == sheets["YW MOLDES MX"]["id"]
+    assert detail(conn, "printing")["company_sheet_id"] == sheets["UV IMPRESION MX"]["id"]
+
+
 def test_startup_seeds_preexisting_pending_and_history_without_waiting_for_another_sync(conn):
     conn.executemany(
         """

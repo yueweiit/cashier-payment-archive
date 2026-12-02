@@ -12,6 +12,14 @@ from .sheet_names import DINGTALK_WORKBENCH_SHEETS, workbench_sheet_name
 UNGROUPED_NAME = "待归组"
 _SEED_KEY = "mexico_company_sheets_seeded_v1"
 _RESERVED_LABELS = {"未归属公司", "未分 sheet", UNGROUPED_NAME, "全部", "全部公司", "全部分公司", "sin asignar", "todas las empresas"}
+_INITIAL_COMPANY_SHEETS = {
+    "amigomart": "AmigoMart",
+    "lemos mx": "LEMOS MX",
+    "uv impresion mx彩印": "UV IMPRESION MX",
+    "uv impresion mx": "UV IMPRESION MX",
+    "yuewei mx": "YUEWEI MX",
+    "yw models": "YW MOLDES MX",
+}
 
 
 class MexicoSheetConflict(ValueError):
@@ -32,12 +40,17 @@ def _valid_company_label(label: str) -> bool:
     return bool(normalized) and len(label) <= 200 and normalized not in _RESERVED_LABELS
 
 
+def _sheet_source_label(company_name, source_sheet):
+    label = company_display_name(company_name, source_sheet)
+    return _INITIAL_COMPANY_SHEETS.get(label.casefold(), label) if label else None
+
+
 def _company_aliases(label: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((label, company_display_name(label, label) or label)))
+    return tuple(dict.fromkeys((label, _sheet_source_label(label, label) or label)))
 
 
 def register_mexico_sheet_functions(conn: sqlite3.Connection) -> None:
-    conn.create_function("mx_company_label", 2, company_display_name, deterministic=True)
+    conn.create_function("mx_company_label", 2, _sheet_source_label, deterministic=True)
 
 
 def ensure_mexico_company_sheets_schema(conn: sqlite3.Connection) -> None:
@@ -136,14 +149,23 @@ def seed_mexico_company_sheets(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT 1 FROM app_settings WHERE key=?", (_SEED_KEY,)).fetchone():
         return
     rows = conn.execute("""
-        SELECT id, mx_company_label(company_name,source_sheet) AS label
+        SELECT id, mx_company_label(company_name,source_sheet) AS label,
+               NULLIF(TRIM(company_name), '') IS NOT NULL
+               AND TRIM(company_name) <> COALESCE(TRIM(applicant_department), '') COLLATE NOCASE AS has_company
         FROM mexico_approval_tracking
         WHERE resolved_region='mexico' AND region_review_status='resolved'
         ORDER BY id
     """).fetchall()
     if not rows:
         return
-    for label in sorted({row["label"] for row in rows if row["label"] and _valid_company_label(row["label"])}):
+    # Older discovery copied the originator department into the company field.
+    # Seed the approved subsidiaries and any separately supplied company names.
+    initial_names = set(_INITIAL_COMPANY_SHEETS.values())
+    labels = {
+        row["label"] for row in rows
+        if row["label"] and (row["has_company"] or row["label"] in initial_names) and _valid_company_label(row["label"])
+    }
+    for label in sorted(labels):
         existing = conn.execute("SELECT sheet_id FROM mexico_company_sheet_labels WHERE label=?", (label,)).fetchone()
         if existing is None:
             conn.execute("INSERT OR IGNORE INTO mexico_company_sheets(name) VALUES(?)", (label,))
