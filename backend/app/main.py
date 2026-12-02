@@ -3726,9 +3726,10 @@ def list_request_payments(
 ) -> Dict[str, Any]:
     with connect() as conn:
         require_batch(conn, batch_id)
-        require_accessible_request(conn, batch_id, request_id, user)
-        refresh_payment_summaries(conn, request_id, bump_version=False)
-        request_row = conn.execute("SELECT * FROM payment_requests WHERE id = ?", (request_id,)).fetchone()
+        request_row = require_accessible_request(conn, batch_id, request_id, user)
+        if not user.get("permission_preview"):
+            refresh_payment_summaries(conn, request_id, bump_version=False)
+            request_row = conn.execute("SELECT * FROM payment_requests WHERE id = ?", (request_id,)).fetchone()
         payments = payment_records_public(conn, request_id)
     return {
         "payments": payments,

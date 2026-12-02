@@ -84,6 +84,25 @@ def test_admin_preview_uses_target_access_and_is_read_only(admin):
         assert ordinary.get("/api/me?preview_user_id=1").status_code == 403
 
 
+def test_china_permission_preview_does_not_refresh_stored_payment_summary(admin):
+    employee = create_account(admin, "china-preview", role="finance")
+    batch = admin.post("/api/batches", json={"name": "中国草稿"}).json()["batch"]
+    requests = f"/api/batches/{batch['id']}/requests"
+    request = admin.post(requests, json={"source_sheet": "广州凌翔", "amount": 100.0}).json()["request"]
+    details = f"{requests}/{request['id']}/payments"
+    with db.connect() as conn:
+        conn.execute("UPDATE payment_requests SET pending_amount = 0 WHERE id = ?", (request["id"],))
+
+    response = admin.get(f"{details}?preview_user_id={employee['id']}")
+    assert response.status_code == 200, response.text
+    with db.connect() as conn:
+        assert conn.execute("SELECT pending_amount FROM payment_requests WHERE id = ?", (request["id"],)).fetchone()[0] == 0
+
+    response = admin.get(details)
+    assert response.status_code == 200, response.text
+    assert response.json()["summary"]["pending_amount"] == 100
+
+
 def test_legacy_mexico_provisioning_migrates_without_updating_existing_china_grants(admin):
     isolated = create_account(admin, "original-mx-finance", role="finance", mexico_access_scope="all")
     shared = create_account(admin, "original-dual", role="finance", mexico_access_scope="all")
