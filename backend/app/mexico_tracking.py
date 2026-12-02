@@ -2,16 +2,29 @@ from __future__ import annotations
 
 import sqlite3
 import json
+import math
+import re
 import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from typing import Any, Dict, Iterable, Optional
 from zoneinfo import ZoneInfo
 
 from .dingtalk_approval_links import approval_applink, cached_approval_links
 from .dingtalk_status import DINGTALK_EXPLICIT_REFUSAL_RESULTS
-from .sheet_names import DINGTALK_WORKBENCH_SHEETS, workbench_sheet_name
+from .mexico_sheets import (
+    MexicoSheetConflict,
+    company_display_name,
+    create_mexico_company_sheet,
+    delete_mexico_company_sheet,
+    ensure_mexico_company_sheets_schema,
+    list_mexico_company_sheets,
+    move_mexico_company_approvals,
+    rename_mexico_company_sheet,
+    seed_mexico_company_sheets,
+)
 
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -501,6 +514,8 @@ def ensure_mexico_tracking_schema(conn: sqlite3.Connection) -> None:
             (key, value, timestamp),
         )
 
+    ensure_mexico_company_sheets_schema(conn)
+
 
 def _setting_value(conn: sqlite3.Connection, key: str, default: str) -> str:
     row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
@@ -952,6 +967,7 @@ def cache_mexico_discovery_candidates(
                 (*values.values(), timestamp, timestamp, approval_no),
             )
             summary["updated"] += 1
+        seed_mexico_company_sheets(conn)
         if manage_transaction:
             conn.commit()
     except Exception:
@@ -1970,6 +1986,8 @@ def _mexico_tracking_where(
     *,
     view: str,
     allowed_sheets: Optional[set[str]] = None,
+    allowed_company_sheet_ids: Optional[set[int]] = None,
+    company_sheet_id: Optional[int] = None,
     participant_name: Optional[str] = None,
     keyword: Optional[str] = None,
     company: Optional[str] = None,
@@ -1982,6 +2000,17 @@ def _mexico_tracking_where(
 ) -> tuple[str, list[Any]]:
     view_clause, params = _mexico_tracking_view_clause(view)
     clauses = [view_clause]
+    if company_sheet_id is not None:
+        clauses.append("company_sheet_id = ?")
+        params.append(company_sheet_id)
+    if allowed_company_sheet_ids is not None:
+        sheet_ids = sorted(allowed_company_sheet_ids)
+        if sheet_ids:
+            placeholders = ", ".join("?" for _ in sheet_ids)
+            clauses.append(f"company_sheet_id IN ({placeholders})")
+            params.extend(sheet_ids)
+        else:
+            clauses.append("0 = 1")
     if allowed_sheets is not None:
         sheets = sorted(str(item).strip() for item in allowed_sheets if str(item).strip())
         if not sheets:
@@ -2085,13 +2114,11 @@ def _mexico_tracking_public(
     payload["workflow_url"], payload["workflow_desktop_url"] = cached_approval_links(
         payload.get("workflow_url"), payload.get("process_instance_id"),
     )
-    company = str(payload.get("company_name") or "").strip()
-    source_sheet = str(payload.get("source_sheet") or "").strip()
-    group = workbench_sheet_name(source_sheet)
-    payload["company_display_name"] = (
-        group if group in DINGTALK_WORKBENCH_SHEETS and company in ("", source_sheet)
-        else company or source_sheet or None
-    )
+    payload["company_display_name"] = company_display_name(payload.get("company_name"), payload.get("source_sheet"))
+    payload["company_sheet_manual"] = bool(payload.get("company_sheet_manual"))
+    amount = payload.get("amount")
+    if not isinstance(amount, (int, float)) or not math.isfinite(amount):
+        payload["amount"] = None
     entered_at = _parse_datetime(payload.get("current_node_entered_at"))
     age_days = node_age_days(entered_at, now=now) if entered_at is not None else 0
     payload["age_days"] = age_days
@@ -2179,6 +2206,27 @@ def _attach_mexico_current_tasks(
         )
 
 
+def _mexico_amount_totals(items):
+    totals: dict[str, Decimal] = {}
+    unverified = 0
+    # SQLite REAL inputs can have more than 28 positions before the decimal.
+    with localcontext() as context:
+        context.prec = 350
+        for item in items:
+            currency = str(item.get("currency") or "").strip()
+            if item.get("amount") is None or not re.fullmatch(r"[a-zA-Z]{3}", currency):
+                unverified += 1
+                continue
+            code = currency.upper()
+            totals[code] = totals.get(code, Decimal(0)) + Decimal(str(item["amount"]))
+        amounts = []
+        for code, total in sorted(totals.items()):
+            rounded = total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            amount = float(rounded)
+            amounts.append({"currency": code, "amount": amount if math.isfinite(amount) else int(rounded)})
+    return amounts, unverified
+
+
 def list_mexico_tracking(
     conn: sqlite3.Connection,
     *,
@@ -2186,6 +2234,8 @@ def list_mexico_tracking(
     page: int = 1,
     page_size: int = 50,
     allowed_sheets: Optional[set[str]] = None,
+    allowed_company_sheet_ids: Optional[set[int]] = None,
+    company_sheet_id: Optional[int] = None,
     participant_name: Optional[str] = None,
     keyword: Optional[str] = None,
     company: Optional[str] = None,
@@ -2205,6 +2255,8 @@ def list_mexico_tracking(
     where, params = _mexico_tracking_where(
         view=view,
         allowed_sheets=allowed_sheets,
+        allowed_company_sheet_ids=allowed_company_sheet_ids,
+        company_sheet_id=company_sheet_id,
         participant_name=participant_name,
         keyword=keyword,
         company=company,
@@ -2219,6 +2271,7 @@ def list_mexico_tracking(
     rows = conn.execute(
         f"""
         SELECT id, approval_no, process_instance_id, source_type, resolved_region,
+               company_sheet_id, company_sheet_name, company_sheet_manual,
                region_resolution_source, region_review_status,
                region_conflict_reason, request_date, applicant_name,
                applicant_department, company_name, source_sheet, summary,
@@ -2226,7 +2279,7 @@ def list_mexico_tracking(
                current_node_name, current_approver_name,
                current_node_entered_at, workflow_url, last_state_synced_at,
                last_attachment_synced_at, last_synced_at, version, updated_at
-        FROM mexico_approval_tracking
+        FROM mexico_company_tracking AS mexico_approval_tracking
         WHERE {where}
         ORDER BY
             CASE WHEN current_node_entered_at IS NULL OR TRIM(current_node_entered_at) = '' THEN 1 ELSE 0 END,
@@ -2240,13 +2293,6 @@ def list_mexico_tracking(
         _mexico_tracking_public(row, settings=settings, now=now)
         for row in rows
     ]
-    _attach_mexico_current_tasks(
-        items,
-        _load_mexico_current_tasks(
-            conn,
-            (str(item.get("approval_no") or "") for item in items),
-        ),
-    )
     requested_warning = str(warning or "").strip().lower()
     if requested_warning:
         if requested_warning not in {"normal", "yellow", "red"}:
@@ -2254,8 +2300,15 @@ def list_mexico_tracking(
         items = [item for item in items if item["warning_level"] == requested_warning]
     total = len(items)
     start = (current_page - 1) * limit
+    page_items = items[start : start + limit]
+    _attach_mexico_current_tasks(
+        page_items, _load_mexico_current_tasks(conn, (item["approval_no"] for item in page_items)),
+    )
+    totals, unverified = _mexico_amount_totals(items)
     return {
-        "items": items[start : start + limit],
+        "items": page_items,
+        "amount_totals": totals,
+        "unverified_amount_count": unverified,
         "total": total,
         "page": current_page,
         "page_size": limit,
@@ -2267,68 +2320,32 @@ def summarize_mexico_tracking(
     conn: sqlite3.Connection,
     *,
     allowed_sheets: Optional[set[str]] = None,
+    allowed_company_sheet_ids: Optional[set[int]] = None,
+    company_sheet_id: Optional[int] = None,
     participant_name: Optional[str] = None,
     include_review: bool = True,
     now: Optional[datetime] = None,
 ) -> Dict[str, int]:
-    pending = list_mexico_tracking(
-        conn,
-        view="pending",
-        page=1,
-        page_size=100,
-        allowed_sheets=allowed_sheets,
-        participant_name=participant_name,
-        now=now,
-    )
-    # Summary must not be truncated by the public page-size ceiling.
-    pending_items = pending["items"]
-    if pending["total"] > len(pending_items):
+    settings = get_mexico_tracking_settings(conn)
+    counts = {"pending": 0, "history": 0, "review": 0, "normal": 0, "yellow": 0, "red": 0}
+    views = ("pending", "history", "review") if include_review else ("pending", "history")
+    for view in views:
         where, params = _mexico_tracking_where(
-            view="pending",
-            allowed_sheets=allowed_sheets,
-            participant_name=participant_name,
+            view=view, allowed_sheets=allowed_sheets, allowed_company_sheet_ids=allowed_company_sheet_ids,
+            company_sheet_id=company_sheet_id, participant_name=participant_name,
         )
-        settings = get_mexico_tracking_settings(conn)
-        rows = conn.execute(
-            f"SELECT * FROM mexico_approval_tracking WHERE {where}", params
-        ).fetchall()
-        pending_items = [
-            _mexico_tracking_public(row, settings=settings, now=now) for row in rows
-        ]
-    history_where, history_params = _mexico_tracking_where(
-        view="history",
-        allowed_sheets=allowed_sheets,
-        participant_name=participant_name,
-    )
-    review_where, review_params = _mexico_tracking_where(
-        view="review",
-        allowed_sheets=allowed_sheets,
-        participant_name=participant_name,
-    )
-    counts = {"normal": 0, "yellow": 0, "red": 0}
-    for item in pending_items:
-        counts[item["warning_level"]] += 1
-    counts.update(
-        {
-            "pending": len(pending_items),
-            "history": int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM mexico_approval_tracking WHERE {history_where}",
-                    history_params,
-                ).fetchone()[0]
-            ),
-            "review": (
-                int(
-                    conn.execute(
-                        f"SELECT COUNT(*) FROM mexico_approval_tracking WHERE {review_where}",
-                        review_params,
-                    ).fetchone()[0]
-                )
-                if include_review
-                else 0
-            ),
-        }
-    )
+        if view == "pending":
+            rows = conn.execute(f"SELECT current_node_entered_at FROM mexico_company_tracking AS mexico_approval_tracking WHERE {where}", params)
+            for row in rows:
+                entered_at = _parse_datetime(row["current_node_entered_at"])
+                age = node_age_days(entered_at, now=now) if entered_at else 0
+                level = warning_level(age, yellow_days=settings["yellow_days"], red_days=settings["red_days"])
+                counts[level] += 1
+                counts["pending"] += 1
+        else:
+            counts[view] = conn.execute(
+                f"SELECT COUNT(*) FROM mexico_company_tracking AS mexico_approval_tracking WHERE {where}", params,
+            ).fetchone()[0]
     return counts
 
 
@@ -2336,6 +2353,8 @@ def summarize_mexico_approvers(
     conn: sqlite3.Connection,
     *,
     allowed_sheets: Optional[set[str]] = None,
+    allowed_company_sheet_ids: Optional[set[int]] = None,
+    company_sheet_id: Optional[int] = None,
     participant_name: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> list[Dict[str, Any]]:
@@ -2344,12 +2363,14 @@ def summarize_mexico_approvers(
     where, params = _mexico_tracking_where(
         view="pending",
         allowed_sheets=allowed_sheets,
+        allowed_company_sheet_ids=allowed_company_sheet_ids,
+        company_sheet_id=company_sheet_id,
         participant_name=participant_name,
     )
     rows = conn.execute(
         f"""
         SELECT approval_no, current_approver_name, current_node_entered_at
-        FROM mexico_approval_tracking
+        FROM mexico_company_tracking AS mexico_approval_tracking
         WHERE {where}
         """,
         params,
@@ -2408,19 +2429,24 @@ def summarize_mexico_approvers(
 def mexico_tracking_filter_options(
     conn: sqlite3.Connection,
     *,
+    view: str = "pending",
     allowed_sheets: Optional[set[str]] = None,
+    allowed_company_sheet_ids: Optional[set[int]] = None,
+    company_sheet_id: Optional[int] = None,
     participant_name: Optional[str] = None,
 ) -> Dict[str, list[str]]:
     where, params = _mexico_tracking_where(
-        view="pending",
+        view=view,
         allowed_sheets=allowed_sheets,
+        allowed_company_sheet_ids=allowed_company_sheet_ids,
+        company_sheet_id=company_sheet_id,
         participant_name=participant_name,
     )
     rows = conn.execute(
         f"""
         SELECT approval_no, company_name, source_sheet, source_type, applicant_name,
                current_approver_name, current_node_name
-        FROM mexico_approval_tracking
+        FROM mexico_company_tracking AS mexico_approval_tracking
         WHERE {where}
         """,
         params,
@@ -2478,15 +2504,23 @@ def get_mexico_tracking_detail(
     tracking_id: int,
     *,
     allowed_sheets: Optional[set[str]] = None,
+    allowed_company_sheet_ids: Optional[set[int]] = None,
+    company_sheet_id: Optional[int] = None,
     participant_name: Optional[str] = None,
     allow_review: bool = True,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     row = conn.execute(
-        "SELECT * FROM mexico_approval_tracking WHERE id = ?", (int(tracking_id),)
+        "SELECT * FROM mexico_company_tracking AS mexico_approval_tracking WHERE id = ?", (int(tracking_id),)
     ).fetchone()
     if row is None:
         raise KeyError(f"Mexico tracking item {tracking_id} does not exist")
+    if row["resolved_region"] == "china":
+        raise PermissionError("region access denied")
+    if allowed_company_sheet_ids is not None and row["company_sheet_id"] not in allowed_company_sheet_ids:
+        raise PermissionError("company sheet access denied")
+    if company_sheet_id is not None and row["company_sheet_id"] != company_sheet_id:
+        raise PermissionError("company sheet access denied")
     if (
         not allow_review
         and (
@@ -2647,8 +2681,9 @@ def resolve_mexico_tracking_region(
                 "version": int(expected_version) + 1,
             },
         )
+        seed_mexico_company_sheets(conn)
         updated = conn.execute(
-            "SELECT * FROM mexico_approval_tracking WHERE id = ?", (int(tracking_id),)
+            "SELECT * FROM mexico_company_tracking WHERE id = ?", (int(tracking_id),)
         ).fetchone()
         conn.commit()
         return _mexico_tracking_public(

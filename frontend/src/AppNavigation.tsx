@@ -18,11 +18,12 @@ import {
 import { useLanguage } from "./i18n";
 
 export type AppTab = "workspace" | "cost-centers" | "daily-payables" | "mexico-tracking" | "archive" | "admin";
+export type AppWorkspace = "china" | "mexico";
 
 export type AppNavigationProps = {
   tab: AppTab;
   canAdmin: boolean;
-  canMexico: boolean;
+  workspace: AppWorkspace;
   onSelect: (tab: AppTab) => void;
 };
 
@@ -32,19 +33,18 @@ type NavigationItem = {
   icon: typeof FileSpreadsheet;
 };
 
-export function AppNavigation({ tab, canAdmin, canMexico, onSelect }: AppNavigationProps) {
+export function AppNavigation({ tab, canAdmin, workspace, onSelect }: AppNavigationProps) {
   const { t } = useLanguage();
   const items = useMemo<NavigationItem[]>(() => {
-    const available: NavigationItem[] = [
+    const available: NavigationItem[] = workspace === "china" ? [
       { tab: "workspace", label: t("工作台", "Panel de trabajo"), icon: FileSpreadsheet },
       { tab: "cost-centers", label: t("成本中心", "Centros de costos"), icon: Building2 },
       { tab: "daily-payables", label: t("每日应付", "Pagos diarios pendientes"), icon: CalendarDays },
-    ];
-    if (canMexico) available.push({ tab: "mexico-tracking", label: t("墨西哥审批", "Aprobaciones de México"), icon: MapPinned });
-    available.push({ tab: "archive", label: t("归档", "Archivo"), icon: Archive });
+      { tab: "archive", label: t("归档", "Archivo"), icon: Archive },
+    ] : [{ tab: "mexico-tracking", label: t("墨西哥审批", "Aprobaciones de México"), icon: MapPinned }];
     if (canAdmin) available.push({ tab: "admin", label: t("管理", "Administración"), icon: Users });
     return available;
-  }, [canAdmin, canMexico, t]);
+  }, [canAdmin, workspace, t]);
   const rootRef = useRef<HTMLElement | null>(null);
   const measureRef = useRef<HTMLDivElement | null>(null);
   const measureItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -131,6 +131,8 @@ export function AppNavigation({ tab, canAdmin, canMexico, onSelect }: AppNavigat
             <button
               key={item.tab}
               data-page={item.tab === "mexico-tracking" ? "mexico-tracking" : undefined}
+              type="button"
+              aria-current={tab === item.tab ? "page" : undefined}
               className={tab === item.tab ? "active" : ""}
               onClick={() => select(item.tab)}
             >
@@ -166,6 +168,7 @@ export function AppNavigation({ tab, canAdmin, canMexico, onSelect }: AppNavigat
                       key={item.tab}
                       ref={(node) => { menuItemRefs.current[index] = node; }}
                       role="menuitem"
+                      aria-current={tab === item.tab ? "page" : undefined}
                       className={tab === item.tab ? "active" : ""}
                       onClick={() => select(item.tab)}
                       onKeyDown={(event) => moveMenuFocus(event, index)}

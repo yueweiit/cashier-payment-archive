@@ -4,6 +4,8 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
+import { createElement } from "react";
+import { createServer } from "vite";
 
 const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const navigationSource = readFileSync(new URL("../src/AppNavigation.tsx", import.meta.url), "utf8");
@@ -11,6 +13,7 @@ const apiSource = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8"
 const i18nSource = readFileSync(new URL("../src/i18n.tsx", import.meta.url), "utf8");
 const helperSource = readFileSync(new URL("../src/mexicoTracking.ts", import.meta.url), "utf8");
 const pageSource = readFileSync(new URL("../src/MexicoTrackingPage.tsx", import.meta.url), "utf8");
+const permissionSource = readFileSync(new URL("../src/WorkspaceAccessFields.tsx", import.meta.url), "utf8");
 const styleSource = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 test("original form links open the desktop app or mobile AppLink without opening the local detail", () => {
@@ -89,9 +92,10 @@ test("tracking page is lightweight, filterable and task-aware", () => {
   assert.match(pageSource, /selectView\("review"\)/);
 });
 
-test("the active view only renders a list returned for that view", () => {
-  assert.ok(/listResult\?\.view === view \? listResult/.test(pageSource), "Render only the visible view");
-  assert.ok(/view: params\.view, items: response\.items/.test(pageSource), "Record the view requested by the response");
+test("only the active view, Sheet, page and filters can display their list and amounts", () => {
+  assert.ok(/listResult\?\.params === listParams \? listResult/.test(pageSource), "Render only the visible query");
+  assert.ok(/params, items: response\.items/.test(pageSource), "Keep the exact query with its results");
+  assert.match(pageSource, /amountTotals: response\.amount_totals, unverified: response\.unverified_amount_count/);
   assert.ok(/params === currentListParams\.current/.test(pageSource), "Ignore delayed replies for an older query");
   assert.ok(/item=\{detail\?\.id === selectedId \? detail : null\}/.test(pageSource), "Keep approval details with the selected row");
   assert.ok(/detailSelection\.current === id && sequence === detailRequestSequence\.current/.test(pageSource), "Ignore delayed details from a closed drawer");
@@ -177,7 +181,7 @@ test("Mexico tracking switches between the approval list and approver statistics
   assert.match(pageSource, /type MexicoPageMode = "list" \| "approvers"/);
   assert.match(pageSource, /mexico-view-tabs/);
   assert.match(pageSource, /mexico-approver-stats/);
-  assert.match(pageSource, /api\.mexicoTrackingApproverStats\(\)/);
+  assert.match(pageSource, /api\.mexicoTrackingApproverStats\(company_sheet_id\)/);
   assert.match(pageSource, /function applyApproverStat/);
   assert.match(pageSource, /setMode\("list"\)/);
   assert.match(pageSource, /\.\.\.appliedFilters,\s*approver:\s*approverName/);
@@ -194,11 +198,75 @@ test("Mexico tracking navigation and actions include Spanish translations", () =
 
 test("user administration exposes Mexico-specific scope and DingTalk identity", () => {
   assert.match(apiSource, /export type MexicoAccessScope = "all" \| "participant" \| "none"/);
-  assert.match(apiSource, /mexico_access_scope:\s*MexicoAccessScope/);
-  assert.match(apiSource, /mexico_identity_name:\s*string \| null/);
-  assert.match(appSource, /墨西哥审批权限/);
-  assert.match(appSource, /钉钉审批姓名/);
-  assert.match(appSource, /mexico_access_scope:\s*draft\.mexico_access_scope/);
-  assert.match(appSource, /mexico_identity_name:\s*draft\.mexico_access_scope === "none"/);
-  assert.match(appSource, /userForm\.mexico_access_scope === "participant"/);
+  assert.match(appSource, /<WorkspaceAccessFields/);
+  assert.match(permissionSource, /钉钉审批姓名/);
+  const compiled = ts.transpileModule(permissionSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2020 },
+  });
+  const helpers = {};
+  const require = createRequire(import.meta.url);
+  new Function("require", "exports", compiled.outputText)((name) => name === "./i18n" ? {} : require(name), helpers);
+  const dual = {
+    ...helpers.workspaceAccessDraft(), mexico: true, mexicoName: " Ana ", mexicoSheets: [7],
+  };
+  assert.deepEqual(helpers.workspaceAccessPayload(dual), {
+    china_access: true, mexico_access_scope: "participant", mexico_identity_name: "Ana",
+    mexico_sheet_ids: [7], mexico_sheet_manage: false,
+  });
+  assert.equal(helpers.validateWorkspaceAccess(dual, "business"), null);
+  assert.ok(helpers.validateWorkspaceAccess({ ...dual, mexicoName: "" }, "business"));
+  assert.ok(helpers.validateWorkspaceAccess({ ...dual, mexicoSheets: [] }, "business"));
+  assert.ok(helpers.validateWorkspaceAccess({ ...dual, china: false, mexico: false }, "business"));
+});
+
+test("original amounts keep their currency, including zero and unknown amounts", () => {
+  const compiled = ts.transpileModule(helperSource, { compilerOptions: { module: ts.ModuleKind.CommonJS } });
+  const helpers = {};
+  new Function("require", "exports", compiled.outputText)(createRequire(import.meta.url), helpers);
+  for (const lang of ["zh", "es"]) {
+    assert.equal(helpers.formatOriginalMoney(0, "MXN", lang), "MXN 0.00");
+    assert.match(helpers.formatOriginalMoney(25, null, lang), lang === "es" ? /25.00.*Moneda por verificar/ : /25.00.*币种待核对/);
+    assert.match(helpers.formatOriginalMoney(null, "MXN", lang), lang === "es" ? /Importe por verificar/ : /金额待核对/);
+    assert.equal(helpers.formatOriginalMoney(5, "USD", lang), "USD 5.00");
+  }
+});
+
+test("a zero subtotal remains visible, separate from other currencies and unverified rows", async () => {
+  const server = await createServer({ server: { middlewareMode: true, hmr: false, watch: null } });
+  try {
+    const { MexicoAmountSummary } = await server.ssrLoadModule("/frontend/src/MexicoCompanySheets.tsx");
+    const { LanguageProvider } = await server.ssrLoadModule("/frontend/src/i18n.tsx");
+    for (const language of ["zh", "es"]) {
+      globalThis.window = { localStorage: { getItem: () => language } };
+      const html = renderToStaticMarkup(createElement(LanguageProvider, null, createElement(MexicoAmountSummary, {
+        totals: [{ currency: "MXN", amount: 0 }, { currency: "USD", amount: 13.8 }], unverified: 2,
+      })));
+      assert.match(html, /MXN 0.00/);
+      assert.match(html, /USD 13.80/);
+      assert.match(html, language === "zh" ? /2 笔金额或币种待核对/ : /2 solicitudes sin importe o moneda confirmados/);
+    }
+  } finally {
+    delete globalThis.window;
+    await server.close();
+  }
+});
+
+test("the move dialog offers the reserved group and excludes a shared current destination", async () => {
+  const server = await createServer({ server: { middlewareMode: true, hmr: false, watch: null } });
+  try {
+    const { MexicoMoveDialog } = await server.ssrLoadModule("/frontend/src/MexicoCompanySheets.tsx");
+    const { LanguageProvider } = await server.ssrLoadModule("/frontend/src/i18n.tsx");
+    globalThis.window = { localStorage: { getItem: () => "es" } };
+    const sheets = ["待归组", "Norte", "Sur"].map((name, id) => ({ id, name, version: 1, pending: 1, history: 0 }));
+    const rows = ["MX-1", "MX-2"].map((approval_no, id) => ({ id, approval_no, version: 1, company_sheet_id: 1 }));
+    const html = renderToStaticMarkup(createElement(LanguageProvider, null,
+      createElement(MexicoMoveDialog, { rows, sheets, preview: false })));
+    assert.match(html, /<option value="0">Sin asignar<\/option>/);
+    assert.match(html, /<option value="2">Sur<\/option>/);
+    assert.doesNotMatch(html, /Norte/);
+    assert.match(html, /2 aprobaciones seleccionadas/);
+  } finally {
+    delete globalThis.window;
+    await server.close();
+  }
 });

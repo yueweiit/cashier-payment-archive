@@ -74,15 +74,15 @@ export function compactDateTime(value: string | null | undefined, language: Lang
 }
 
 export function formatOriginalMoney(amount: number | null | undefined, currency: string | null | undefined, language: Language): string {
-  if (amount === null || amount === undefined) return "—";
-  const code = currency || "CNY";
-  try {
-    return new Intl.NumberFormat(language === "es" ? "es-MX" : "zh-CN", {
-      style: "currency",
-      currency: code,
-      maximumFractionDigits: 2,
-    }).format(amount);
-  } catch {
-    return `${code} ${Number(amount).toLocaleString()}`;
-  }
+  if (typeof amount !== "number" || !Number.isFinite(amount)) return language === "es" ? "Importe por verificar" : "金额待核对";
+  const formatted = new Intl.NumberFormat(language === "es" ? "es-MX" : "zh-CN", {
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  }).format(amount);
+  const code = currency?.trim().toUpperCase();
+  if (!code || !/^[A-Z]{3}$/.test(code)) return `${formatted} · ${language === "es" ? "Moneda por verificar" : "币种待核对"}`;
+  return `${code} ${formatted}`;
+}
+
+export function mexicoSheetLabel(id: number, name: string, language: Language) {
+  return id === 0 ? (language === "es" ? "Sin asignar" : "待归组") : name;
 }

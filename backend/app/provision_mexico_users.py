@@ -164,8 +164,8 @@ def provision_mexico_users(
                     """
                     INSERT INTO users (
                         username, password_hash, role, display_name, active,
-                        mexico_access_scope, mexico_identity_name, created_at
-                    ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                        china_access, mexico_access_scope, mexico_identity_name, created_at
+                    ) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?)
                     """,
                     (
                         spec.username,

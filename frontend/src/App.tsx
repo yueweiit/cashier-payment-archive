@@ -1,14 +1,16 @@
-import { ClipboardEvent, DragEvent, FormEvent, Fragment, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ClipboardEvent, DragEvent, FormEvent, Fragment, KeyboardEvent, Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlignLeft,
   AlertTriangle,
   ArrowRight,
   Archive,
+  ArrowLeftRight,
   ChevronLeft,
   ChevronRight,
   Download,
   Database,
+  Eye,
   FileSpreadsheet,
   Filter,
   History,
@@ -32,6 +34,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  scopedApiUrl,
   AuthMode,
   type AdminUser,
   isApiError,
@@ -47,7 +50,7 @@ import {
   DailyPayableTrend,
   ForeignAmountCorrectionPreview,
   HistoricalCurrencyRestorePreview,
-  MexicoAccessScope,
+  MexicoCompanySheet,
   DingtalkWorkflow,
   EmployeeDepartmentImportResult,
   ExternalExpenseImportResult,
@@ -78,9 +81,8 @@ import { DingtalkAutoImportPanel, DingtalkReviewControl, matchesDingtalkImportFi
 import { currentLanguage, LanguageProvider, useLanguage } from "./i18n";
 import { buildDirtyGridPayload, sameSheetOrder } from "./gridSave";
 import { canDirectlyEditGridField, isErpLockedRequestField, normalizeCellValue, parseClipboardTable } from "./gridClipboard";
-import { AppNavigation, type AppTab } from "./AppNavigation";
+import { AppNavigation, type AppTab, type AppWorkspace } from "./AppNavigation";
 import { CostCenterPage } from "./CostCenterPage";
-import { MexicoTrackingPage } from "./MexicoTrackingPage";
 import { defaultDailyPayablesExportRange, shanghaiIsoDate, validateDailyPayablesExportRange } from "./dailyPayablesExport";
 import { matchesPaymentStatusFilter, paymentStatusCounts, requestCanAddPayment, requestIsCompleted, requestIsPaymentRefused, requestOutstandingAmount, requestPaymentStatus } from "./paymentStatus";
 import { batchWorkbenchSheetOrder, canRenameWorkbenchSheet, moveToWorkbenchSheet, normalizeWorkbenchSheet, requestWorkbenchSheet, shouldResetWorkbenchSheets, withoutWorkbenchSheet, workbenchGridColumnOrder, workbenchGridColumnVisible, workbenchSheetTarget } from "./workbenchSheets";
@@ -88,12 +90,18 @@ import { assignExternalExpenseGroup, externalExpenseImportPlan, externalExpenseR
 import { requestEditorSheetChoices, selectRequestEditorSheet } from "./requestEditorSheets";
 import { weeklyImportSheetTarget } from "./weeklyImportSheets";
 import { changeLegacySheetPermission, changeSheetGroupPermission, sheetGroupPermissionState, sheetPermissionPatch, type SheetGroupChanges } from "./sheetPermissionGroups";
+import {
+  WorkspaceAccessFields, validateWorkspaceAccess, workspaceAccessDraft, workspaceAccessPayload, type WorkspaceAccessDraft,
+  type WorkspaceAccessInvalidField,
+} from "./WorkspaceAccessFields";
 
 type Tab = AppTab;
 type RequestEditorTab = "request" | "approval" | "payments" | "workflow" | "attachments";
 type PendingEditorNavigation =
   | { kind: "close" }
   | { kind: "switch"; request: Partial<PaymentRequest>; initialTab: RequestEditorTab };
+
+const MexicoTrackingPage = lazy(() => import("./MexicoTrackingPage").then((module) => ({ default: module.MexicoTrackingPage })));
 
 const emptyRequest: Partial<PaymentRequest> = {
   payment_account: "私户",
@@ -317,6 +325,8 @@ function AppContent() {
   const [authMode, setAuthMode] = useState<AuthMode>("local");
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
+  const [previewError, setPreviewError] = useState("");
+  const previewRequested = new URLSearchParams(window.location.search).has("preview_user_id");
 
   useEffect(() => {
     async function initialize() {
@@ -327,20 +337,38 @@ function AppContent() {
           const result = await api.me();
           setUser(result.user);
         } catch (error) {
-          if (isApiError(error) && error.status === 401) {
+          if (previewRequested) {
+            setPreviewError((error as Error).message);
+          } else if (isApiError(error) && error.status === 401) {
             setUser(null);
           } else {
             setMessage((error as Error).message);
           }
         }
       } catch (error) {
-        setMessage((error as Error).message);
+        if (previewRequested) setPreviewError((error as Error).message);
+        else setMessage((error as Error).message);
       } finally {
         setLoading(false);
       }
     }
     initialize();
-  }, []);
+  }, [previewRequested]);
+
+  const loggedIn = Boolean(user);
+  useEffect(() => {
+    if (!loggedIn) return;
+    let cancelled = false;
+    const refreshAccess = () => {
+      api.me().then((result) => { if (!cancelled) setUser(result.user); }).catch((error: unknown) => {
+        if (cancelled || !isApiError(error)) return;
+        if (previewRequested && [401, 403, 404].includes(error.status)) setPreviewError(error.message);
+        else if (error.status === 401) setUser(null);
+      });
+    };
+    window.addEventListener("focus", refreshAccess);
+    return () => { cancelled = true; window.removeEventListener("focus", refreshAccess); };
+  }, [loggedIn, previewRequested]);
 
   const loginParams = new URLSearchParams(window.location.search);
   const ssoError = loginParams.get("sso_error");
@@ -356,19 +384,28 @@ function AppContent() {
   }
 
   useEffect(() => {
-    if (!loading && !user && authMode === "eims" && !ssoError && !loggedOut && !message) {
+    if (!previewRequested && !loading && !user && authMode === "eims" && !ssoError && !loggedOut && !message) {
       window.location.replace("/api/auth/eims/start");
     }
-  }, [loading, user, authMode, ssoError, loggedOut, message]);
+  }, [previewRequested, loading, user, authMode, ssoError, loggedOut, message]);
 
   const { t } = useLanguage();
   if (loading) return <div className="center-screen">{t("加载中", "Cargando")}</div>;
+  if (previewError) return (
+    <div className="center-screen">
+      <section className="login-panel">
+        <strong>{t("无法预览员工工作台", "No se pudo abrir la vista del empleado")}</strong>
+        <p>{previewError}</p>
+        <a href="?panel=users">{t("返回用户管理", "Volver a usuarios")}</a>
+      </section>
+    </div>
+  );
   if (!user && authMode === "eims" && !ssoError && !loggedOut && !message) {
     return <div className="center-screen">{t("正在前往 EIMS 登录", "Redirigiendo a EIMS")}</div>;
   }
   if (!user || ssoError) return <Login onLogin={completeLocalLogin} authMode={authMode} ssoError={ssoError} loggedOut={loggedOut} configError={message} />;
 
-  return <Shell user={user} authMode={authMode} message={message} setMessage={setMessage} onLogout={() => setUser(null)} />;
+  return <Shell key={user.id} user={user} authMode={authMode} message={message} setMessage={setMessage} onLogout={() => setUser(null)} />;
 }
 
 function GlobalFeedback({
@@ -443,33 +480,78 @@ function Shell({
   onLogout: () => void;
 }) {
   const { language, t, toggleLanguage } = useLanguage();
-  const [tab, setTab] = useState<Tab>("workspace");
-  const [batches, setBatches] = useState<Batch[]>([]);
+  const canChina = user.role === "admin" || user.china_access;
+  const canMexico = user.role === "admin" || user.mexico_access_scope !== "none";
+  const preview = Boolean(user.permission_preview);
+  const [requestedWorkspace, setWorkspace] = useState<AppWorkspace>(() =>
+    new URLSearchParams(window.location.search).get("workspace") === "mexico" ? "mexico" : "china",
+  );
+  const workspace: AppWorkspace = requestedWorkspace === "mexico" ? (canMexico ? "mexico" : "china") : (canChina ? "china" : "mexico");
+  const workspaceTab: Tab = workspace === "china" ? "workspace" : "mexico-tracking";
+  const canAdmin = !preview && (user.role === "admin" || (workspace === "china" && user.role === "general_manager"));
+  const [requestedTab, setTab] = useState<Tab>(() =>
+    new URLSearchParams(window.location.search).get("panel") === "users" ? "admin" : workspaceTab,
+  );
+  const tab = requestedTab === "admin" ? (canAdmin ? "admin" : workspaceTab)
+    : workspace === "mexico" || requestedTab === "mexico-tracking" ? workspaceTab : requestedTab;
+  const chinaPermissions = JSON.stringify([user.role, user.sheet_permissions, user.china_sheet_group_permissions]);
+  const [batchResult, setBatchResult] = useState<{ permissions: string; batches: Batch[] } | null>(null);
+  const batches = batchResult?.permissions === chinaPermissions ? batchResult.batches : [];
   const [selectedBatchId, setSelectedBatchId] = useState<number | null>(null);
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
   const [accountNotice, setAccountNotice] = useState("");
-  const canMexico = user.role === "admin" || user.mexico_access_scope !== "none";
+  const [workspaceDirty, setWorkspaceDirty] = useState(false);
+  const batchLoad = useRef(0);
+  const chinaData = workspace === "china" && (tab === "workspace" || tab === "archive");
+  const mexicoPermissions = JSON.stringify([user.mexico_access_scope, user.mexico_identity_name, user.mexico_sheet_ids, user.mexico_sheet_manage]);
 
   const selectedBatch = batches.find((batch) => batch.id === selectedBatchId) || batches[0] || null;
 
   async function loadBatches() {
+    const sequence = ++batchLoad.current;
     const res = await api.batches();
-    setBatches(res.batches);
-    if (!res.batches.length) {
-      setSelectedBatchId(null);
-    } else if (!selectedBatchId || !res.batches.some((batch) => batch.id === selectedBatchId)) {
-      setSelectedBatchId(res.batches[0].id);
-    }
+    if (sequence !== batchLoad.current) return;
+    setBatchResult({ permissions: chinaPermissions, batches: res.batches });
+    setSelectedBatchId((current) => res.batches.some((batch) => batch.id === current) ? current : res.batches[0]?.id ?? null);
   }
 
   useEffect(() => {
-    loadBatches().catch((err) => setMessage((err as Error).message));
-  }, []);
+    if (!chinaData) { setBatchResult(null); return; }
+    let active = true;
+    loadBatches().catch((error: Error) => { if (active) setMessage(error.message); });
+    return () => { active = false; batchLoad.current += 1; };
+  }, [chinaData, chinaPermissions, setMessage]);
 
-  useEffect(() => {
-    if (!canMexico && tab === "mexico-tracking") setTab("workspace");
-  }, [canMexico, tab]);
+  function allowNavigation() {
+    return !workspaceDirty || window.confirm(t(
+      "当前请款有未保存的更改。继续离开工作台？",
+      "Hay cambios sin guardar. ¿Salir del panel de trabajo?",
+    ));
+  }
+
+  function selectWorkspace(next: AppWorkspace) {
+    if (next === workspace || !allowNavigation()) return;
+    if ((next === "china" && !canChina) || (next === "mexico" && !canMexico)) return;
+    setWorkspaceDirty(false);
+    setWorkspace(next);
+    setTab(next === "china" ? "workspace" : "mexico-tracking");
+    const url = new URL(window.location.href);
+    url.searchParams.set("workspace", next);
+    url.searchParams.delete("panel");
+    history.replaceState(null, "", url);
+  }
+
+  function selectTab(next: Tab) {
+    if (next === tab || !allowNavigation()) return;
+    setWorkspaceDirty(false);
+    setTab(next);
+    const url = new URL(window.location.href);
+    if (next === "admin") url.searchParams.set("panel", "users");
+    else url.searchParams.delete("panel");
+    url.searchParams.set("workspace", workspace);
+    history.replaceState(null, "", url);
+  }
 
   async function logout() {
     try {
@@ -493,18 +575,28 @@ function Shell({
         <div className="app-brand">
           <FileSpreadsheet />
           <strong>{t("出纳请款明细", "Detalle de solicitudes de pago de tesorería")}</strong>
+          {canChina && canMexico && (
+            <label className="app-workspace-switch">
+              <ArrowLeftRight size={15} aria-hidden="true" />
+              <select aria-label={t("切换工作台", "Cambiar de espacio de trabajo")} value={workspace}
+                onChange={(event) => selectWorkspace(event.target.value as AppWorkspace)}>
+                <option value="china">{t("中国工作台", "Tesorería de China")}</option>
+                <option value="mexico">{t("墨西哥工作台", "Aprobaciones de México")}</option>
+              </select>
+            </label>
+          )}
         </div>
         <AppNavigation
           tab={tab}
-          canAdmin={isPrivilegedRole(user.role)}
-          canMexico={user.role === "admin" || user.mexico_access_scope !== "none"}
-          onSelect={setTab}
+          canAdmin={canAdmin}
+          workspace={workspace}
+          onSelect={selectTab}
         />
         <div className="app-userbar">
           <button className="icon-text language-button" type="button" onClick={toggleLanguage} title={language === "zh" ? "Cambiar a español" : "切换为中文"}>
             <Languages size={15} />{language === "zh" ? "Español" : "中文"}
           </button>
-          {authMode === "eims" ? (
+          {authMode === "eims" || preview ? (
             <div className="app-user" aria-label={`${user.display_name}，${roleLabels[user.role]}`}>
               <span>{user.display_name}</span>
               <small>{roleLabels[user.role]}</small>
@@ -515,10 +607,10 @@ function Shell({
               <small>{roleLabels[user.role]}</small>
             </button>
           )}
-          <button className="icon-text" onClick={logout}>
+          {!preview && <button className="icon-text" onClick={logout}>
             <LogOut size={15} />
             退出
-          </button>
+          </button>}
         </div>
       </header>
       <GlobalFeedback
@@ -528,6 +620,12 @@ function Shell({
         setAccountNotice={setAccountNotice}
       />
       <main className="main-pane">
+        {preview && (
+          <div className="permission-preview-bar">
+            <span>{t("只读权限预览", "Vista de solo lectura")} · <strong>{user.display_name}</strong></span>
+            <a href={`?panel=users&workspace=${workspace}`}>{t("返回用户管理", "Volver a usuarios")}</a>
+          </div>
+        )}
         {tab !== "mexico-tracking" && (
           <header className="topbar">
             <h1>{tabTitle(tab, language)}</h1>
@@ -535,6 +633,7 @@ function Shell({
         )}
         {tab === "workspace" && (
           <Workspace
+            key={chinaPermissions}
             user={user}
             batches={batches}
             selectedBatch={selectedBatch}
@@ -543,13 +642,19 @@ function Shell({
             refreshToken={workspaceRefreshToken}
             onImported={() => setWorkspaceRefreshToken((value) => value + 1)}
             setMessage={setMessage}
+            onDirtyChange={setWorkspaceDirty}
           />
         )}
         {tab === "cost-centers" && <CostCenterPage />}
-        {tab === "daily-payables" && <DailyPayablesView setMessage={setMessage} />}
-        {tab === "mexico-tracking" && canMexico && <MexicoTrackingPage user={user} setMessage={setMessage} />}
+        {tab === "daily-payables" && <DailyPayablesView key={chinaPermissions} setMessage={setMessage} />}
+        {tab === "mexico-tracking" && canMexico && (
+          <Suspense fallback={<p role="status">{t("正在加载墨西哥审批", "Cargando aprobaciones de México")}</p>}>
+            <MexicoTrackingPage key={mexicoPermissions} user={user} setMessage={setMessage} />
+          </Suspense>
+        )}
         {tab === "archive" && (
           <ArchiveView
+            key={chinaPermissions}
             user={user}
             batches={batches}
             selectedBatch={selectedBatch}
@@ -562,7 +667,7 @@ function Shell({
             setMessage={setMessage}
           />
         )}
-        {tab === "admin" && <AdminView authMode={authMode} setMessage={setMessage} />}
+        {tab === "admin" && canAdmin && <AdminView user={user} workspace={workspace} authMode={authMode} setMessage={setMessage} />}
       </main>
       {passwordDialogOpen && authMode !== "eims" && (
         <ChangePasswordDialog
@@ -2172,6 +2277,7 @@ function Workspace({
   refreshToken,
   onImported,
   setMessage,
+  onDirtyChange,
 }: {
   user: User;
   batches: Batch[];
@@ -2181,11 +2287,12 @@ function Workspace({
   refreshToken: number;
   onImported: () => void;
   setMessage: (message: string) => void;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   const { language, t } = useLanguage();
   const isSmallScreen = useSmallScreen();
   const [gridRows, setGridRows] = useState<GridRow[]>([]);
-  const importSummary = useDingtalkImportSummary(user.role === "business" ? undefined : selectedBatch?.id, refreshToken);
+  const importSummary = useDingtalkImportSummary(user.role === "business" || user.permission_preview ? undefined : selectedBatch?.id, refreshToken);
   const [importFilter, setImportFilter] = useState<{ batchId: number; filter: DingtalkImportFilter } | null>(null);
   const autoFilter = importFilter && importFilter.batchId === selectedBatch?.id ? importFilter.filter : "all";
   const latestImportDay = importSummary.summary?.latest_import_day;
@@ -2349,12 +2456,12 @@ function Workspace({
     ? (user.role === "business" ? firstVisibleSheet : "手工录入")
     : activeSheet;
   const defaultSourceSheet = workbenchSheetTarget(defaultWorkbenchSheet, selectedBatch, gridRows);
-  const canManageBatchOperations = user.role !== "business";
-  const canManageSheets = user.role !== "business";
-  const canArchiveBatch = ["finance", "general_manager", "admin"].includes(user.role);
-  const canRestoreBatch = isPrivilegedRole(user.role);
-  const canManageDraftState = selectedBatch?.status === "draft" && isPrivilegedRole(user.role);
-  const canEditGrid = selectedBatch?.status !== "archived" || isPrivilegedRole(user.role);
+  const canManageBatchOperations = !user.permission_preview && user.role !== "business";
+  const canManageSheets = canManageBatchOperations;
+  const canArchiveBatch = !user.permission_preview && ["finance", "general_manager", "admin"].includes(user.role);
+  const canRestoreBatch = !user.permission_preview && isPrivilegedRole(user.role);
+  const canManageDraftState = selectedBatch?.status === "draft" && canRestoreBatch;
+  const canEditGrid = !user.permission_preview && (selectedBatch?.status !== "archived" || isPrivilegedRole(user.role));
   const canCreateRequests = canEditGrid && (user.role !== "business" || Boolean(firstVisibleSheet));
   const canReorderSheets = canManageSheets && canEditGrid && !hasUnsavedChanges && !sheetOrderSaving;
   const batchPayableAmount = Number(selectedBatch?.total_amount) || 0;
@@ -2424,14 +2531,18 @@ function Workspace({
   }
 
   useEffect(() => {
+    onDirtyChange(hasUnsavedChanges || editorDirty);
     const handler = (event: BeforeUnloadEvent) => {
-      if (!hasUnsavedChanges) return;
+      if (!hasUnsavedChanges && !editorDirty) return;
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [hasUnsavedChanges]);
+    return () => {
+      onDirtyChange(false);
+      window.removeEventListener("beforeunload", handler);
+    };
+  }, [hasUnsavedChanges, editorDirty, onDirtyChange]);
 
   useEffect(() => {
     if (activeSheet === ALL_SHEET) return;
@@ -2694,7 +2805,7 @@ function Workspace({
       return;
     }
     if (!hasActiveExportFilter) {
-      window.open(`/api/batches/${selectedBatch.id}/export.xlsx`, "_blank");
+      window.open(scopedApiUrl(`/api/batches/${selectedBatch.id}/export.xlsx`), "_blank", "noopener");
       return;
     }
     const params = new URLSearchParams({ filtered: "true" });
@@ -2715,7 +2826,7 @@ function Workspace({
     if (activeSheet !== ALL_SHEET) params.set("workbench_sheet", activeSheet);
     if (autoFilter === "latest" && latestImportDay) params.set("dingtalk_auto_import_day", latestImportDay);
     if (autoFilter === "pending") params.set("dingtalk_review_pending", "true");
-    window.open(`/api/batches/${selectedBatch.id}/export.xlsx?${params.toString()}`, "_blank");
+    window.open(scopedApiUrl(`/api/batches/${selectedBatch.id}/export.xlsx?${params.toString()}`), "_blank", "noopener");
   }
 
   async function restoreInitialDraftState() {
@@ -3560,7 +3671,8 @@ function Workspace({
             deletedLocalIds={deletedLocalIds}
             selectedRows={selectedRows}
             setSelectedRows={setSelectedRows}
-            readOnly={selectedBatch.status === "archived" && !isPrivilegedRole(user.role)}
+            readOnly={!canEditGrid}
+            permissionPreview={Boolean(user.permission_preview)}
             canEditField={(field) => canEditGrid && canEditRequestField(user.role, field) && (user.role !== "business" || field !== "source_sheet")}
             onEdit={openRequestEditor}
             onSave={saveGridChanges}
@@ -3608,7 +3720,7 @@ function Workspace({
             await loadRequests();
             await reloadBatches();
           }}
-          canEditAttachments={selectedBatch.status !== "archived" || isPrivilegedRole(user.role)}
+          canEditAttachments={canEditGrid}
           canEditField={(field) => canEditGrid && canEditRequestField(user.role, field) && (user.role !== "business" || field !== "source_sheet")}
           onCurrencyChange={requestCurrencyConversion}
         />
@@ -4413,6 +4525,7 @@ function EditablePaymentGrid({
   selectedRows,
   setSelectedRows,
   readOnly,
+  permissionPreview,
   onEdit,
   onSave,
   defaultSourceSheet,
@@ -4433,6 +4546,7 @@ function EditablePaymentGrid({
   setSelectedRows: (ids: number[]) => void;
   onEdit: (request: PaymentRequest, tab?: RequestEditorTab) => void;
   readOnly: boolean;
+  permissionPreview: boolean;
   onSave: () => void;
   defaultSourceSheet: string;
   defaultWorkbenchSheet: string;
@@ -4752,7 +4866,9 @@ function EditablePaymentGrid({
                     <Paperclip size={14} />
                     {row.id && Number(attachmentCounts[row.id] || 0) > 0
                       ? (headerLanguage === "es" ? `${Number(attachmentCounts[row.id] || 0)} archivo(s)` : `附件 ${Number(attachmentCounts[row.id] || 0)}`)
-                      : (headerLanguage === "es" ? "Subir" : "上传")}
+                      : permissionPreview
+                        ? (headerLanguage === "es" ? "Archivos" : "附件")
+                        : (headerLanguage === "es" ? "Subir" : "上传")}
                   </button>
                 </td>
               </tr>
@@ -4851,9 +4967,9 @@ function RequestEditor({
   const isDirty = requestFormDirty(request, form, fields);
   const erpOwned = form.erp_payment_owner === "deeplinkerp";
   const attachmentsEditable = canEditAttachments && !erpOwned;
-  const canManagePayments = !erpOwned && ["finance", "general_manager", "admin"].includes(user.role)
+  const canManagePayments = !user.permission_preview && !erpOwned && ["finance", "general_manager", "admin"].includes(user.role)
     && (batch.status === "draft" || isPrivilegedRole(user.role));
-  const canCorrectArchived = batch.status === "archived" && isPrivilegedRole(user.role);
+  const canCorrectArchived = !user.permission_preview && batch.status === "archived" && isPrivilegedRole(user.role);
   const payableAmount = Number(form.amount || 0);
   const paidAmount = Number(form.paid_amount || 0);
   const pendingAmount = requestOutstandingAmount({ ...form, pending_amount: form.pending_amount ?? Math.max(0, payableAmount - paidAmount) });
@@ -5363,7 +5479,7 @@ function RequestEditor({
                     <div className="attachment-actions">
                       {isImageAttachment(item) && <button className="ghost-button" type="button" onClick={() => previewAttachment(item)}><ImageIcon size={14} />预览</button>}
                       {!isImageAttachment(item) && item.file_url && (
-                        <a className="ghost-button" href={item.file_url} target="_blank" rel="noreferrer">
+                        <a className="ghost-button" href={scopedApiUrl(item.file_url)} target="_blank" rel="noreferrer">
                           <Download size={14} />{isPdfAttachment(item) ? "查看" : "下载"}
                         </a>
                       )}
@@ -5390,7 +5506,7 @@ function RequestEditor({
             <button className="ghost-button" type="button" onClick={refreshAfterConflict} disabled={saving}>刷新后重新编辑</button>
           </div>
         )}
-        <div className="request-editor-actions">
+        {!user.permission_preview && <div className="request-editor-actions">
           <div className={isDirty ? "editor-save-state dirty" : "editor-save-state"}>
             <strong>{isDirty ? "有未保存修改" : "已保存"}</strong>
             <span>{activeTab === "payments" || activeTab === "workflow" || activeTab === "attachments" ? "付款、流程和附件单独同步生效" : "保存请款后继续留在当前抽屉"}</span>
@@ -5401,7 +5517,7 @@ function RequestEditor({
               <Save size={16} />{saving ? "保存中" : "保存请款"}
             </button>
           </div>
-        </div>
+        </div>}
       </footer>
       {previewImages && (
         <ImagePreviewDialog
@@ -5717,9 +5833,9 @@ function PaymentDetailsPanel({
             <div className="payment-voucher-list">
               {payment.vouchers.map((voucher) => (
                 <div className="payment-voucher" key={voucher.id}>
-                  <a href={voucher.file_url} target="_blank" rel="noreferrer" title={voucher.original_filename || voucher.label || "付款凭证"}>
+                  <a href={scopedApiUrl(voucher.file_url)} target="_blank" rel="noreferrer" title={voucher.original_filename || voucher.label || "付款凭证"}>
                     {voucher.voucher_type === "image" ? (
-                      <img src={voucher.file_url} alt={voucher.original_filename || "付款凭证"} />
+                      <img src={scopedApiUrl(voucher.file_url)} alt={voucher.original_filename || "付款凭证"} />
                     ) : (
                       <span className="pdf-voucher">PDF</span>
                     )}
@@ -5925,7 +6041,7 @@ function ArchiveView({
                 </div>
                 <footer>
                   <button className="primary-button" type="button" onClick={() => onOpenBatch(batch.id)}>查看批次</button>
-                  <button className="ghost-button" type="button" onClick={() => window.open(`/api/batches/${batch.id}/export.xlsx`, "_blank")}>
+                  <button className="ghost-button" type="button" onClick={() => window.open(scopedApiUrl(`/api/batches/${batch.id}/export.xlsx`), "_blank", "noopener")}>
                     <Download size={15} />导出
                   </button>
                   {user.role !== "business" && (
@@ -5965,7 +6081,7 @@ function ArchiveView({
                   <td className="action-cell">
                     <button className="ghost-button" onClick={(event) => {
                       event.stopPropagation();
-                      window.open(`/api/batches/${batch.id}/export.xlsx`, "_blank");
+                      window.open(scopedApiUrl(`/api/batches/${batch.id}/export.xlsx`), "_blank", "noopener");
                     }}>
                       <Download size={15} />
                       导出
@@ -5979,7 +6095,7 @@ function ArchiveView({
                         日志
                       </button>
                     )}
-                    {batch.status === "draft" && isPrivilegedRole(user.role) && (
+                    {!user.permission_preview && batch.status === "draft" && isPrivilegedRole(user.role) && (
                       <button className="danger-button" onClick={(event) => {
                         event.stopPropagation();
                         deleteDraft(batch);
@@ -5998,7 +6114,7 @@ function ArchiveView({
       </section>
       {user.role !== "business" && !isSmallScreen && (
         <section className="side-panel">
-          <button className="primary-button" onClick={archive} disabled={!selectedBatch || selectedBatch.status === "archived"}>
+          <button className="primary-button" onClick={archive} disabled={user.permission_preview || !selectedBatch || selectedBatch.status === "archived"}>
             <Archive size={16} />
             归档当前批次
           </button>
@@ -6207,34 +6323,38 @@ function SheetPermissionPicker({
   );
 }
 
-function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (message: string) => void }) {
+function AdminView({ user, workspace, authMode, setMessage }: {
+  user: User; workspace: AppWorkspace; authMode: AuthMode; setMessage: (message: string) => void;
+}) {
   const { t } = useLanguage();
+  const canAssignRegions = user.role === "admin";
   const accountIdLabel = authMode === "eims" ? t("绑定 ID", "ID de vinculación") : t("账号 ID", "ID de cuenta");
-  type UserForm = {
-    username: string;
-    password: string;
-    dingtalk_user_id: string;
-    role: UserRole;
-    display_name: string;
-    active: boolean;
-    sheet_permissions: string[];
-    sheet_group_changes: SheetGroupChanges;
-    mexico_access_scope: MexicoAccessScope;
-    mexico_identity_name: string;
-  };
   type UserDraft = {
-    display_name: string;
     dingtalk_user_id: string;
     role: UserRole;
+    display_name: string;
     active: boolean;
     password: string;
-    sheet_permissions: string[];
-    sheet_group_changes: SheetGroupChanges;
-    mexico_access_scope: MexicoAccessScope;
-    mexico_identity_name: string;
+  };
+  type UserForm = UserDraft & {
+    username: string;
+    access: WorkspaceAccessDraft;
+    groupChanges: SheetGroupChanges;
+  };
+  type AccessEdit = {
+    user: AdminUser;
+    access: WorkspaceAccessDraft;
+    area: AppWorkspace;
+    legacyPermissions: string[];
+    groupChanges: SheetGroupChanges;
   };
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [availableSheetGroups, setAvailableSheetGroups] = useState<string[]>([]);
+  const [mexicoSheets, setMexicoSheets] = useState<MexicoCompanySheet[]>([]);
+  const [accessEdit, setAccessEdit] = useState<AccessEdit | null>(null);
+  const [accessBusy, setAccessBusy] = useState(false);
+  const [accessError, setAccessError] = useState("");
+  const [invalidAccessField, setInvalidAccessField] = useState<WorkspaceAccessInvalidField>();
   const emptyUserForm = (): UserForm => ({
     username: "",
     password: authMode === "eims" ? "" : "Yuewei123",
@@ -6242,15 +6362,15 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
     role: "business",
     display_name: "",
     active: true,
-    sheet_permissions: [],
-    sheet_group_changes: {},
-    mexico_access_scope: "none",
-    mexico_identity_name: "",
+    access: workspaceAccessDraft(),
+    groupChanges: {},
   });
   const [userForm, setUserForm] = useState<UserForm>(emptyUserForm);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [creatingUser, setCreatingUser] = useState(false);
   const [createUserError, setCreateUserError] = useState("");
+  const [createAccessArea, setCreateAccessArea] = useState<AppWorkspace>("china");
+  const [invalidCreateField, setInvalidCreateField] = useState<WorkspaceAccessInvalidField>();
   const [userDrafts, setUserDrafts] = useState<Record<number, UserDraft>>({});
   const [userQuery, setUserQuery] = useState("");
   const visibleUsers = useMemo(() => {
@@ -6266,6 +6386,8 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
         roleLabel,
         item.mexico_access_scope,
         item.mexico_identity_name,
+        item.china_access && "中国 China",
+        item.mexico_access_scope !== "none" && "墨西哥 México",
         ...(item.sheet_permissions || []),
         ...Object.entries(item.sheet_group_states || {}).filter(([, state]) => state !== "none").map(([group]) => group),
       ]
@@ -6280,18 +6402,17 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
       role: item.role,
       active: item.active,
       password: "",
-      sheet_permissions: item.sheet_permissions || [],
-      sheet_group_changes: {},
-      mexico_access_scope: item.mexico_access_scope,
-      mexico_identity_name: item.mexico_identity_name || "",
     };
   }
 
-  async function load() {
+  async function load(preserveDrafts = false) {
     const userRes = await api.users();
     setUsers(userRes.users);
     setAvailableSheetGroups(userRes.available_sheet_groups || []);
-    setUserDrafts(Object.fromEntries(userRes.users.map((item) => [item.id, draftForUser(item)])));
+    setMexicoSheets(userRes.available_mexico_sheets);
+    setUserDrafts((previous) => Object.fromEntries(userRes.users.map((item) => [
+      item.id, (preserveDrafts && previous[item.id]) || draftForUser(item),
+    ])));
   }
 
   useEffect(() => {
@@ -6301,6 +6422,8 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
   function openCreateUserDialog() {
     setUserForm(emptyUserForm());
     setCreateUserError("");
+    setInvalidCreateField(undefined);
+    setCreateAccessArea("china");
     setCreateDialogOpen(true);
   }
 
@@ -6326,23 +6449,26 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
       setCreateUserError("初始密码至少需要 6 位");
       return;
     }
-    const mexicoIdentityName = userForm.mexico_identity_name.trim();
-    if (userForm.mexico_access_scope === "participant" && !mexicoIdentityName) {
-      setCreateUserError("仅本人参与权限必须填写钉钉审批姓名");
+    const accessError = validateWorkspaceAccess(userForm.access, userForm.role);
+    if (accessError) {
+      setInvalidCreateField(accessError.field);
+      if (accessError.field !== "workspace") setCreateAccessArea("mexico");
+      setCreateUserError(t(accessError.zh, accessError.es));
       return;
     }
     setCreatingUser(true);
     setCreateUserError("");
     try {
       await api.createUser({
-        ...userForm,
-        ...(authMode === "eims" ? { password: undefined } : {}),
+        role: userForm.role,
+        active: userForm.active,
+        password: authMode === "eims" ? undefined : userForm.password,
         dingtalk_user_id: authMode === "hybrid" ? userForm.dingtalk_user_id.trim() || null : undefined,
         username,
         display_name: displayName,
-        sheet_permissions: userForm.role === "business" ? userForm.sheet_permissions : [],
-        sheet_group_changes: userForm.role === "business" ? userForm.sheet_group_changes : {},
-        mexico_identity_name: userForm.mexico_access_scope === "none" ? null : mexicoIdentityName || null,
+        sheet_permissions: [],
+        sheet_group_changes: userForm.role === "business" ? userForm.groupChanges : {},
+        ...workspaceAccessPayload(userForm.access),
       });
       await load();
       setCreateDialogOpen(false);
@@ -6364,20 +6490,12 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
   async function saveUser(item: AdminUser) {
     const draft = userDrafts[item.id];
     if (!draft) return;
-    const mexicoIdentityName = draft.mexico_identity_name.trim();
-    if (draft.mexico_access_scope === "participant" && !mexicoIdentityName) {
-      setMessage("仅本人参与权限必须填写钉钉审批姓名");
-      return;
-    }
     const dingtalkUserId = draft.dingtalk_user_id.trim() || null;
     const result = await api.updateUser(item.id, {
       display_name: draft.display_name,
       ...(authMode === "hybrid" && dingtalkUserId !== (item.dingtalk_user_id || null) ? { dingtalk_user_id: dingtalkUserId } : {}),
       role: draft.role,
       active: draft.active,
-      ...(draft.role === "business" ? sheetPermissionPatch(item.sheet_permissions || [], draft.sheet_permissions, draft.sheet_group_changes) : {}),
-      mexico_access_scope: draft.mexico_access_scope,
-      mexico_identity_name: draft.mexico_access_scope === "none" ? null : mexicoIdentityName || null,
       ...(draft.password ? { password: draft.password } : {}),
     });
     if (result.session_revoked) {
@@ -6386,6 +6504,55 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
     }
     await load();
     setMessage(draft.password ? "用户已保存，密码已修改" : "用户已保存");
+  }
+
+  function openAccess(item: AdminUser) {
+    setAccessError("");
+    setInvalidAccessField(undefined);
+    setAccessEdit({ user: item, access: workspaceAccessDraft(item), area: workspace, legacyPermissions: item.sheet_permissions, groupChanges: {} });
+  }
+
+  function previewAccount(item: AdminUser, preferred: AppWorkspace = workspace) {
+    if (!canAssignRegions || !item.active || item.role === "admin") return;
+    const query = new URLSearchParams({ preview_user_id: String(item.id), workspace: preferred });
+    window.location.assign("?" + query.toString());
+  }
+
+  async function saveAccess(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!accessEdit || accessBusy || accessEdit.user.role === "admin") return;
+    const { user: target, access, area, legacyPermissions, groupChanges } = accessEdit;
+    const validation = validateWorkspaceAccess(access, target.role);
+    if (validation) {
+      setInvalidAccessField(validation.field);
+      if (validation.field !== "workspace") setAccessEdit((current) => current && { ...current, area: "mexico" });
+      setAccessError(t(validation.zh, validation.es));
+      return;
+    }
+    const sheetPatch = target.role === "business" ? sheetPermissionPatch(target.sheet_permissions, legacyPermissions, groupChanges) : {};
+    if (!canAssignRegions && Object.keys(sheetPatch).length === 0) {
+      setAccessEdit(null);
+      return;
+    }
+    setAccessBusy(true);
+    setAccessError("");
+    try {
+      await api.updateUser(target.id, { ...sheetPatch, ...(canAssignRegions ? workspaceAccessPayload(access) : {}) });
+      const submitter = (event.nativeEvent as SubmitEvent).submitter;
+      if (submitter instanceof HTMLButtonElement && submitter.value === "preview") {
+        const previewWorkspace = access.china && (!access.mexico || area === "china") ? "china" : "mexico";
+        previewAccount(target, previewWorkspace);
+      }
+      else {
+        await load(true);
+        setAccessEdit(null);
+        setMessage(t("权限已保存", "Permisos guardados"));
+      }
+    } catch (error) {
+      setAccessError((error as Error).message);
+    } finally {
+      setAccessBusy(false);
+    }
   }
 
   async function toggleUserActive(item: User) {
@@ -6425,12 +6592,12 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
         <div className="admin-user-tools">
           <div className="search-box">
             <Search size={16} />
-            <input value={userQuery} onChange={(event) => setUserQuery(event.target.value)} placeholder="搜索账号、姓名、角色" />
+            <input value={userQuery} onChange={(event) => setUserQuery(event.target.value)} placeholder={t("搜索账号、姓名、角色或工作台", "Buscar cuenta, nombre, rol o espacio")} />
           </div>
         </div>
         <div className="table-wrap">
           <table className="data-table">
-            <thead><tr><th>{accountIdLabel}</th><th>账号</th><th>姓名</th>{authMode === "hybrid" && <th>钉钉员工 UserID</th>}<th>角色</th><th>Sheet 权限</th><th>墨西哥审批权限</th><th>钉钉审批姓名</th><th>状态</th>{authMode !== "eims" && <th>修改密码</th>}<th>操作</th></tr></thead>
+            <thead><tr><th>{accountIdLabel}</th><th>账号</th><th>姓名</th>{authMode === "hybrid" && <th>钉钉员工 UserID</th>}<th>角色</th><th>{t("工作台", "Espacio de trabajo")}</th><th>{t("数据范围", "Alcance")}</th><th>状态</th>{authMode !== "eims" && <th>修改密码</th>}<th>操作</th></tr></thead>
             <tbody>
               {visibleUsers.map((item) => {
                 const draft = userDrafts[item.id] || draftForUser(item);
@@ -6456,45 +6623,22 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
                     /></td>}
                     <td>
                       <select value={draft.role} onChange={(event) => updateUserDraft(item.id, { role: event.target.value as UserRole })}>
-                        {Object.entries(roleLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                        {Object.entries(roleLabels).filter(([value]) => canAssignRegions || value !== "admin").map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                       </select>
                     </td>
                     <td>
-                      <SheetPermissionPicker
-                        options={availableSheetGroups}
-                        states={item.sheet_group_states}
-                        changes={draft.sheet_group_changes}
-                        originalPermissions={item.sheet_permissions || []}
-                        legacyPermissions={draft.sheet_permissions}
-                        unmappedPermissions={item.unmapped_sheet_permissions}
-                        disabled={draft.role !== "business"}
-                        onChange={(sheet_group_changes) => updateUserDraft(item.id, { sheet_group_changes })}
-                        onLegacyChange={(sheet_permissions) => updateUserDraft(item.id, { sheet_permissions })}
-                      />
+                      <div className="workspace-access-badges">
+                        {item.china_access && <span className="china">{t("中国", "China")}</span>}
+                        {item.mexico_access_scope !== "none" && <span className="mexico">{t("墨西哥", "México")}</span>}
+                      </div>
                     </td>
-                    <td>
-                      <select
-                        value={draft.mexico_access_scope}
-                        onChange={(event) => {
-                          const mexico_access_scope = event.target.value as MexicoAccessScope;
-                          updateUserDraft(item.id, {
-                            mexico_access_scope,
-                            ...(mexico_access_scope === "none" ? { mexico_identity_name: "" } : {}),
-                          });
-                        }}
-                      >
-                        <option value="none">不可访问</option>
-                        <option value="participant">仅本人参与</option>
-                        <option value="all">全部审批</option>
-                      </select>
-                    </td>
-                    <td>
-                      <input
-                        value={draft.mexico_identity_name}
-                        placeholder={draft.mexico_access_scope === "participant" ? "必填：钉钉审批姓名" : "选填"}
-                        disabled={draft.mexico_access_scope === "none"}
-                        onChange={(event) => updateUserDraft(item.id, { mexico_identity_name: event.target.value })}
-                      />
+                    <td className="admin-access-summary">
+                      {item.china_access && <span>{t("中国", "China")} · {item.role === "business"
+                        ? t("按授权 Sheet", "Hojas asignadas") : roleLabels[item.role]}</span>}
+                      {item.mexico_access_scope !== "none" && <span>{t("墨西哥", "México")} · {item.mexico_access_scope === "participant"
+                        ? t("仅本人参与", "Solo participación propia") : t("所有人的审批", "Todo el equipo")}
+                        {item.mexico_sheet_ids !== null && " · " + t(item.mexico_sheet_ids.length + " 个 Sheet", item.mexico_sheet_ids.length + " hojas")}
+                        {item.mexico_sheet_manage && " · " + t("可维护 Sheet", "Gestiona hojas")}</span>}
                     </td>
                     <td>
                       <label className="inline-check">
@@ -6504,6 +6648,12 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
                     </td>
                     {authMode !== "eims" && <td><input type="password" placeholder="输入新密码，留空不改" value={draft.password} onChange={(event) => updateUserDraft(item.id, { password: event.target.value })} /></td>}
                     <td className="table-actions">
+                      <button className="ghost-button" type="button" onClick={() => openAccess(item)}>
+                        {item.role === "admin" ? t("查看权限", "Ver permisos") : t("配置权限", "Configurar permisos")}
+                      </button>
+                      {canAssignRegions && item.active && item.role !== "admin" && <button className="ghost-button" type="button" onClick={() => previewAccount(item)}>
+                        <Eye size={15} />{t("预览工作台", "Vista previa")}
+                      </button>}
                       <button className="ghost-button" type="button" onClick={() => saveUser(item).catch((error) => setMessage((error as Error).message))}>保存</button>
                       {authMode !== "eims" && <button className="ghost-button" type="button" onClick={() => resetPassword(item)}>重置密码</button>}
                       <button className="ghost-button" type="button" onClick={() => toggleUserActive(item)}>{item.active ? "停用" : "启用"}</button>
@@ -6516,6 +6666,45 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
           </table>
         </div>
       </section>
+      {accessEdit && (
+        <Modal title={t("配置权限", "Configurar permisos") + " · " + accessEdit.user.display_name}
+          onClose={() => setAccessEdit(null)} closeDisabled={accessBusy} className="workspace-access-modal">
+          <form onSubmit={saveAccess}>
+            <WorkspaceAccessFields
+              draft={accessEdit.access} role={accessEdit.user.role} canAssignRegions={canAssignRegions}
+              area={accessEdit.area} invalidField={invalidAccessField}
+              onAreaChange={(area) => {
+                setInvalidAccessField(undefined);
+                setAccessEdit((current) => current && { ...current, area });
+              }}
+              sheets={mexicoSheets} onChange={(access) => {
+                setInvalidAccessField(undefined);
+                setAccessError("");
+                setAccessEdit((current) => current && { ...current, access });
+              }}
+              chinaSettings={<SheetPermissionPicker
+                options={availableSheetGroups} states={accessEdit.user.sheet_group_states} changes={accessEdit.groupChanges}
+                originalPermissions={accessEdit.user.sheet_permissions} legacyPermissions={accessEdit.legacyPermissions}
+                unmappedPermissions={accessEdit.user.unmapped_sheet_permissions} disabled={accessEdit.user.role !== "business"}
+                onChange={(groupChanges) => setAccessEdit((current) => current && { ...current, groupChanges })}
+                onLegacyChange={(legacyPermissions) => setAccessEdit((current) => current && { ...current, legacyPermissions })}
+              />}
+            />
+            {accessError && <p className="error-text" role="alert">{accessError}</p>}
+            {accessEdit.user.role !== "admin" && (
+              <div className="create-user-actions">
+                <button type="button" className="ghost-button" disabled={accessBusy} onClick={() => setAccessEdit(null)}>
+                  {t("取消", "Cancelar")}
+                </button>
+                {canAssignRegions && accessEdit.user.active && <button type="submit" value="preview" className="ghost-button" disabled={accessBusy}>
+                  <Eye size={15} />{t("保存并预览", "Guardar y previsualizar")}
+                </button>}
+                <button type="submit" value="save" className="primary-button" disabled={accessBusy}>{t("保存权限", "Guardar permisos")}</button>
+              </div>
+            )}
+          </form>
+        </Modal>
+      )}
       {createDialogOpen && (
         <Modal title="新增用户" onClose={closeCreateUserDialog} className="create-user-modal">
           <form className="create-user-form" onSubmit={createUser}>
@@ -6572,62 +6761,29 @@ function AdminView({ authMode, setMessage }: { authMode: AuthMode; setMessage: (
                   setUserForm({
                     ...userForm,
                     role,
-                    sheet_permissions: role === "business" ? userForm.sheet_permissions : [],
-                    sheet_group_changes: role === "business" ? userForm.sheet_group_changes : {},
+                    groupChanges: role === "business" ? userForm.groupChanges : {},
+                    access: role === "admin" ? workspaceAccessDraft() : userForm.access,
                   });
                 }}
                 disabled={creatingUser}
               >
-                {Object.entries(roleLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                {Object.entries(roleLabels).filter(([value]) => canAssignRegions || value !== "admin").map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select>
             </label>
-            <label>
-              墨西哥审批权限
-              <select
-                value={userForm.mexico_access_scope}
-                onChange={(event) => {
-                  const mexico_access_scope = event.target.value as MexicoAccessScope;
-                  setUserForm({
-                    ...userForm,
-                    mexico_access_scope,
-                    mexico_identity_name: mexico_access_scope === "none" ? "" : userForm.mexico_identity_name,
-                  });
+            <div className="span-2">
+              <WorkspaceAccessFields
+                draft={userForm.access} role={userForm.role} canAssignRegions={canAssignRegions}
+                area={createAccessArea} invalidField={invalidCreateField}
+                onAreaChange={setCreateAccessArea}
+                sheets={mexicoSheets} onChange={(access) => {
+                  setInvalidCreateField(undefined);
+                  setCreateUserError("");
+                  setUserForm((current) => ({ ...current, access }));
                 }}
-                disabled={creatingUser}
-              >
-                <option value="none">不可访问</option>
-                <option value="participant">仅本人参与</option>
-                <option value="all">全部审批</option>
-              </select>
-            </label>
-            <label>
-              钉钉审批姓名
-              <input
-                value={userForm.mexico_identity_name}
-                onChange={(event) => setUserForm({ ...userForm, mexico_identity_name: event.target.value })}
-                placeholder={userForm.mexico_access_scope === "participant" ? "必填，需与审批流程姓名完全一致" : "选填"}
-                disabled={creatingUser || userForm.mexico_access_scope === "none"}
+                chinaSettings={<SheetPermissionPicker options={availableSheetGroups} changes={userForm.groupChanges}
+                  disabled={userForm.role !== "business"} onChange={(groupChanges) => setUserForm((current) => ({ ...current, groupChanges }))} />}
               />
-              <small>
-                {userForm.mexico_access_scope === "participant"
-                  ? "仅显示申请、审批或抄送中本人参与的流程。"
-                  : "全部审批权限可选填，方便记录对应身份。"}
-              </small>
-            </label>
-            <label className="span-2">
-              Sheet 权限
-              <SheetPermissionPicker
-                options={availableSheetGroups}
-                changes={userForm.sheet_group_changes}
-                disabled={userForm.role !== "business"}
-                onChange={(sheet_group_changes) => setUserForm({ ...userForm, sheet_group_changes })}
-              />
-              <small>
-                {userForm.role === "business"
-                  ? "未选择分组时，该用户登录后看不到任何 Sheet。"
-                  : "该角色按照系统权限查看全部分组，无需单独授权。"}
-              </small>
-            </label>
+            </div>
             <label className="inline-check create-user-active span-2">
               <input
                 type="checkbox"
@@ -7086,7 +7242,7 @@ function isDingtalkAttachment(attachment: AttachmentLink) {
 }
 
 function attachmentImageUrl(attachment: AttachmentLink) {
-  return attachment.file_url || api.attachmentFileUrl(attachment.id);
+  return scopedApiUrl(attachment.file_url || api.attachmentFileUrl(attachment.id));
 }
 
 function attachmentTitle(attachment: AttachmentLink, fallback: string) {

@@ -6,6 +6,7 @@ import io
 import mimetypes
 import math
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -25,7 +26,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from starlette.concurrency import run_in_threadpool
 
 from .attachment_io import save_embedded_image_attachments, save_embedded_payment_vouchers
@@ -120,6 +121,13 @@ from .fx_rates import (
     normalize_currency,
 )
 from .file_storage import register_file_object, resolve_attachment_path, write_stream
+from .mexico_sheets import (
+    MexicoSheetConflict,
+    create_mexico_company_sheet,
+    delete_mexico_company_sheet,
+    move_mexico_company_approvals,
+    rename_mexico_company_sheet,
+)
 from .mexico_tracking import (
     acquire_or_reuse_mexico_sync_run,
     cache_mexico_discovery_candidates,
@@ -132,6 +140,7 @@ from .mexico_tracking import (
     get_mexico_tracking_detail,
     get_mexico_tracking_settings,
     get_mexico_sync_run,
+    list_mexico_company_sheets,
     list_mexico_tracking,
     list_mexico_attachment_download_candidates,
     mark_mexico_attachment_failed,
@@ -432,8 +441,11 @@ class UserIn(BaseModel):
     active: bool = True
     sheet_permissions: list[str] = Field(default_factory=list)
     sheet_group_changes: Dict[str, bool] = Field(default_factory=dict)
+    china_access: bool = True
     mexico_access_scope: str = "none"
     mexico_identity_name: Optional[str] = None
+    mexico_sheet_ids: Optional[list[StrictInt]] = None
+    mexico_sheet_manage: bool = False
     dingtalk_user_id: Optional[str] = None
 
 
@@ -444,9 +456,35 @@ class UserPatch(BaseModel):
     active: Optional[bool] = None
     sheet_permissions: Optional[list[str]] = None
     sheet_group_changes: Optional[Dict[str, bool]] = None
+    china_access: Optional[bool] = None
     mexico_access_scope: Optional[str] = None
     mexico_identity_name: Optional[str] = None
+    mexico_sheet_ids: Optional[list[StrictInt]] = None
+    mexico_sheet_manage: Optional[bool] = None
     dingtalk_user_id: Optional[str] = None
+
+
+class MexicoSheetIn(BaseModel):
+    name: str = Field(max_length=200)
+
+
+class MexicoSheetRenameIn(MexicoSheetIn):
+    expected_version: int = Field(ge=1)
+
+
+class MexicoSheetDeleteIn(BaseModel):
+    expected_version: int = Field(ge=1)
+    target_sheet_id: Optional[int] = Field(default=None, ge=1)
+
+
+class MexicoSheetMoveRow(BaseModel):
+    id: int = Field(ge=1)
+    version: int = Field(ge=1)
+
+
+class MexicoSheetMoveIn(BaseModel):
+    rows: list[MexicoSheetMoveRow] = Field(min_length=1, max_length=200)
+    target_sheet_id: int = Field(ge=0)
 
 
 class DictionaryIn(BaseModel):
@@ -699,9 +737,31 @@ def replace_user_sheet_permissions(
     return normalized
 
 
+def has_china_access(user: Dict[str, Any]) -> bool:
+    return user["role"] == ROLE_ADMIN or bool(user["china_access"])
+
+
+def can_manage_mexico_sheets(user: Dict[str, Any]) -> bool:
+    return user["role"] == ROLE_ADMIN or (
+        user["mexico_access_scope"] == "all"
+        and not user["mexico_sheets_restricted"]
+        and bool(user["mexico_sheet_manage"])
+    )
+
+
+def allowed_mexico_sheet_ids(conn, user: Dict[str, Any]) -> Optional[set[int]]:
+    if user["role"] == ROLE_ADMIN or not user["mexico_sheets_restricted"]:
+        return None
+    return {
+        int(row["sheet_id"])
+        for row in conn.execute("SELECT sheet_id FROM user_mexico_sheet_permissions WHERE user_id = ?", (user["id"],))
+    }
+
+
 def user_public(
     row: Dict[str, Any],
     sheet_permissions: Optional[list[str]] = None,
+    mexico_sheet_ids: Optional[set[int]] = None,
 ) -> Dict[str, Any]:
     public = {
         "id": row["id"],
@@ -709,9 +769,14 @@ def user_public(
         "role": row["role"],
         "display_name": row["display_name"],
         "active": bool(row["active"]),
-        "mexico_access_scope": str(row.get("mexico_access_scope") or "none"),
+        "china_access": has_china_access(row),
+        "mexico_access_scope": "all" if row["role"] == ROLE_ADMIN else row["mexico_access_scope"],
         "mexico_identity_name": str(row.get("mexico_identity_name") or "").strip() or None,
+        "mexico_sheet_ids": None if mexico_sheet_ids is None else sorted(mexico_sheet_ids),
+        "mexico_sheet_manage": can_manage_mexico_sheets(row),
     }
+    if row.get("permission_preview"):
+        public["permission_preview"] = True
     if sheet_permissions is not None:
         public["sheet_permissions"] = list(sheet_permissions)
     return public
@@ -719,7 +784,11 @@ def user_public(
 
 def user_public_with_permissions(conn, row: Dict[str, Any]) -> Dict[str, Any]:
     data = row_to_dict(row) if not isinstance(row, dict) else dict(row)
-    return user_public(data, load_user_sheet_permissions(conn, int(data["id"])))
+    user_id = int(data["id"])
+    profile = user_public(data, load_user_sheet_permissions(conn, user_id), allowed_mexico_sheet_ids(conn, data))
+    if has_china_access(data) and user_has_restricted_sheet_access(data):
+        profile["china_sheet_group_permissions"] = load_user_sheet_group_overrides(conn, user_id)
+    return profile
 
 
 def available_sheet_names(conn) -> list[str]:
@@ -754,7 +823,9 @@ def sheet_permission_display_groups(conn) -> Dict[str, set[str]]:
 def admin_user_public(conn, row, groups_by_source: Dict[str, set[str]]) -> Dict[str, Any]:
     user = user_public_with_permissions(conn, row)
     user["dingtalk_user_id"] = row["dingtalk_user_id"]
-    overrides = load_user_sheet_group_overrides(conn, int(user["id"]))
+    overrides = user.get("china_sheet_group_permissions")
+    if overrides is None:
+        overrides = load_user_sheet_group_overrides(conn, int(user["id"]))
     legacy_groups: set[str] = set()
     unmapped = []
     for sheet in user["sheet_permissions"]:
@@ -829,10 +900,32 @@ def current_user(request: Request) -> Dict[str, Any]:
             """,
             (token, now_iso()),
         ).fetchone()
-    sources = {"eims": {"eims"}, "hybrid": {"dingtalk", "local"}, "local": {"local"}}
-    if not row or row["session_auth_source"] not in sources[auth_mode()]:
-        raise HTTPException(status_code=401, detail="登录已失效")
+        sources = {"eims": {"eims"}, "hybrid": {"dingtalk", "local"}, "local": {"local"}}
+        if not row or row["session_auth_source"] not in sources[auth_mode()]:
+            raise HTTPException(status_code=401, detail="登录已失效")
+
+        preview_id = request.query_params.get("preview_user_id")
+        if preview_id is not None:
+            if row["role"] != ROLE_ADMIN:
+                raise HTTPException(status_code=403, detail="仅管理员可预览员工权限")
+            if request.method not in {"GET", "HEAD"}:
+                raise HTTPException(status_code=403, detail="权限预览只能查看")
+            if not re.fullmatch(r"[1-9][0-9]{0,17}", preview_id):
+                raise HTTPException(status_code=400, detail="预览账号无效")
+            target = conn.execute(
+                "SELECT * FROM users WHERE id = ? AND active = 1 AND deleted_at IS NULL AND role <> 'admin'",
+                (int(preview_id),),
+            ).fetchone()
+            if target is None:
+                raise HTTPException(status_code=404, detail="预览账号不存在或已停用")
+            return {**row_to_dict(target), "permission_preview": True}
     return row_to_dict(row)
+
+
+def current_china_user(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+    if not has_china_access(user):
+        raise HTTPException(status_code=403, detail="无权访问中国工作台")
+    return user
 
 
 def user_has_restricted_sheet_access(user: Dict[str, Any]) -> bool:
@@ -903,6 +996,29 @@ def mexico_tracking_participant_name(user: Dict[str, Any]) -> Optional[str]:
         if identity:
             return identity
     raise HTTPException(status_code=403, detail="无权访问墨西哥审批")
+
+
+def current_mexico_user(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+    mexico_tracking_participant_name(user)
+    return user
+
+
+def mexico_tracking_access(conn, user: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "participant_name": mexico_tracking_participant_name(user),
+        "allowed_company_sheet_ids": allowed_mexico_sheet_ids(conn, user),
+    }
+
+
+def mexico_sync_run_for_user(run: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, Any]:
+    if user["role"] == ROLE_ADMIN or (user["mexico_access_scope"] == "all" and not user["mexico_sheets_restricted"]):
+        return run
+    # The shared job covers all companies. Scoped viewers need only its completion state.
+    return {
+        **{key: run.get(key) for key in ("id", "kind", "trigger_type", "status", "phase", "state_committed_at", "fresh")},
+        "processed_count": 0, "total_count": 0, "attachment_processed_count": 0, "attachment_total_count": 0,
+        "error_message": "墨西哥审批同步失败" if run.get("error_message") else None,
+    }
 
 
 def ensure_sheet_access(
@@ -1101,8 +1217,8 @@ def batch_public_for_user(
     return data
 
 
-def require_roles(*roles: str):
-    def dependency(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+def require_roles(*roles: str, china: bool = True):
+    def dependency(user: Dict[str, Any] = Depends(current_china_user if china else current_user)) -> Dict[str, Any]:
         if user["role"] not in roles:
             raise HTTPException(status_code=403, detail="权限不足")
         return user
@@ -1196,6 +1312,53 @@ def validate_mexico_user_access(scope: Any, identity: Any) -> tuple[str, Optiona
     return normalized_scope, normalized_identity
 
 
+def validate_workspaces(role: str, china_access: Optional[bool], mexico_scope: str) -> None:
+    validate_user_role(role)
+    if china_access is None:
+        raise HTTPException(status_code=400, detail="中国工作台权限无效")
+    if role != ROLE_ADMIN and not china_access and mexico_scope == "none":
+        raise HTTPException(status_code=400, detail="请至少选择一个工作台")
+
+
+def require_user_management(
+    user: Dict[str, Any] = Depends(require_roles(*GENERAL_MANAGER_ROLES)),
+) -> Dict[str, Any]:
+    if user.get("permission_preview"):
+        raise HTTPException(status_code=403, detail="权限预览只能查看工作台")
+    return user
+
+
+def validate_mexico_sheet_grants(conn, ids: Optional[list[int]], scope: str) -> Optional[list[int]]:
+    if ids is None:
+        return None
+    ids = sorted(set(ids))
+    if scope != "none" and not ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个墨西哥分公司 Sheet")
+    if len(ids) > 200:
+        raise HTTPException(status_code=400, detail="Sheet 权限数量不能超过 200 个")
+    if ids:
+        placeholders = ", ".join("?" for _ in ids)
+        count = conn.execute(f"SELECT COUNT(*) FROM mexico_company_sheets WHERE id IN ({placeholders})", ids).fetchone()[0]
+        if count != len(ids):
+            raise HTTPException(status_code=400, detail="墨西哥分公司 Sheet 已变更，请刷新后重新选择")
+    return ids
+
+
+def replace_mexico_sheet_grants(conn, user_id: int, ids: Optional[list[int]]) -> None:
+    conn.execute("UPDATE users SET mexico_sheets_restricted = ? WHERE id = ?", (int(ids is not None), user_id))
+    conn.execute("DELETE FROM user_mexico_sheet_permissions WHERE user_id = ?", (user_id,))
+    conn.executemany(
+        "INSERT INTO user_mexico_sheet_permissions (user_id, sheet_id) VALUES (?, ?)",
+        [(user_id, sheet_id) for sheet_id in ids or []],
+    )
+
+
+def can_assign_mexico_sheet_management(scope: str, restricted: bool, requested: bool) -> bool:
+    if requested and (scope != "all" or restricted):
+        raise HTTPException(status_code=400, detail="维护墨西哥 Sheet 需要全部审批和全部分公司权限")
+    return requested
+
+
 def active_privileged_user_count(conn) -> int:
     row = conn.execute(
         f"""
@@ -1212,6 +1375,11 @@ def active_privileged_user_count(conn) -> int:
 def ensure_can_change_user(conn, target, actor: Dict[str, Any], updates: Dict[str, Any]) -> None:
     if "role" in updates:
         validate_user_role(updates["role"])
+    if actor["role"] != ROLE_ADMIN and (
+        target["role"] == ROLE_ADMIN or not target["china_access"] or target["mexico_access_scope"] != "none"
+        or updates.get("role") == ROLE_ADMIN
+    ):
+        raise HTTPException(status_code=403, detail="仅管理员可维护管理员或墨西哥工作台账号")
     deleting_user = bool(updates.get("deleted_at"))
     if target["id"] == actor["id"] and (updates.get("active") == 0 or deleting_user):
         raise HTTPException(status_code=400, detail="不能停用或删除当前登录账号")
@@ -1227,6 +1395,12 @@ def ensure_can_change_user(conn, target, actor: Dict[str, Any], updates: Dict[st
     )
     if removing_privileged_user and active_privileged_user_count(conn) <= 1:
         raise HTTPException(status_code=400, detail="至少保留一个启用的管理员或总经理账号")
+    if (
+        target["role"] == ROLE_ADMIN and target["active"]
+        and (updates.get("active") == 0 or deleting_user or updates.get("role", ROLE_ADMIN) != ROLE_ADMIN)
+        and conn.execute("SELECT COUNT(*) FROM users WHERE active = 1 AND deleted_at IS NULL AND role = 'admin'").fetchone()[0] <= 1
+    ):
+        raise HTTPException(status_code=400, detail="至少保留一个启用的管理员账号")
 
 
 @app.on_event("startup")
@@ -1438,12 +1612,13 @@ def logout(request: Request, response: Response) -> Dict[str, Any]:
 
 
 @app.get("/api/me")
-def me(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+def me(response: Response, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     with connect() as conn:
         return {"user": user_public_with_permissions(conn, user)}
 
 
-@app.get("/api/cost-centers", dependencies=[Depends(current_user)])
+@app.get("/api/cost-centers", dependencies=[Depends(current_china_user)])
 def list_cost_centers() -> Dict[str, Any]:
     return {"entries": COST_CENTERS}
 
@@ -1474,7 +1649,7 @@ def normalized_request_grid_preference(value: Any = None) -> Dict[str, Any]:
 
 
 @app.get("/api/me/preferences/request-grid")
-def get_request_grid_preference(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+def get_request_grid_preference(user: Dict[str, Any] = Depends(current_china_user)) -> Dict[str, Any]:
     with connect() as conn:
         row = conn.execute(
             "SELECT value_json FROM user_ui_preferences WHERE user_id = ? AND preference_key = ?",
@@ -1490,7 +1665,7 @@ def get_request_grid_preference(user: Dict[str, Any] = Depends(current_user)) ->
 @app.put("/api/me/preferences/request-grid")
 def update_request_grid_preference(
     payload: RequestGridPreferenceIn,
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> Dict[str, Any]:
     allowed = set(REQUEST_GRID_COLUMN_KEYS)
     submitted = [str(key or "").strip() for key in [*payload.order, *payload.hidden]]
@@ -1582,7 +1757,7 @@ def daily_payables_http_error(exc: DailyPayablesError) -> HTTPException:
 @app.get("/api/daily-payables/summary")
 def get_daily_payables_summary(
     selected_date: date = Query(alias="date"),
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> Dict[str, Any]:
     try:
         with connect() as conn:
@@ -1600,7 +1775,7 @@ def get_daily_payables_summary(
 def get_daily_payables_details(
     selected_date: date = Query(alias="date"),
     currency: str = "",
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> Dict[str, Any]:
     normalized_currency = str(currency or "").strip().upper()
     if normalized_currency and normalized_currency not in SUPPORTED_CURRENCIES:
@@ -1628,7 +1803,7 @@ def get_daily_payables_details(
 def get_daily_payables_trend(
     start: date,
     end: date,
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> Dict[str, Any]:
     try:
         with connect() as conn:
@@ -1647,7 +1822,7 @@ def get_daily_payables_trend(
 def export_daily_payables(
     start: date,
     end: date,
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> FileResponse:
     if not _DAILY_PAYABLES_EXPORT_SLOTS.acquire(blocking=False):
         raise HTTPException(
@@ -1699,13 +1874,13 @@ def export_daily_payables(
     return GuaranteedCleanupFileResponse(
         output_path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}", "Cache-Control": "private, no-store"},
         cleanup=cleanup_export,
     )
 
 
 @app.get("/api/batches")
-def list_batches(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+def list_batches(user: Dict[str, Any] = Depends(current_china_user)) -> Dict[str, Any]:
     with connect() as conn:
         access_sql, access_params = sheet_access_filter(conn, user, "p.source_sheet")
         active_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')}"
@@ -1978,7 +2153,7 @@ def review_daily_import_request(
 
 
 @app.get("/api/batches/{batch_id}")
-def get_batch(batch_id: int, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+def get_batch(batch_id: int, user: Dict[str, Any] = Depends(current_china_user)) -> Dict[str, Any]:
     with connect() as conn:
         access_sql, access_params = sheet_access_filter(conn, user, "p.source_sheet")
         active_join_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')}"
@@ -2508,7 +2683,7 @@ def list_requests(
     workbench_sheet: str = "",
     dingtalk_lifecycle: str = "active",
     execution_region: str = "",
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> Dict[str, Any]:
     resolved_lifecycle = request_lifecycle_for_user(user, dingtalk_lifecycle)
     conditions, params = payment_request_filter_parts(
@@ -3547,7 +3722,7 @@ def delete_request(
 def list_request_payments(
     batch_id: int,
     request_id: int,
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> Dict[str, Any]:
     with connect() as conn:
         require_batch(conn, batch_id)
@@ -3573,7 +3748,7 @@ def list_request_payments(
 def get_request_dingtalk_workflow(
     batch_id: int,
     request_id: int,
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> Dict[str, Any]:
     with connect() as conn:
         require_batch(conn, batch_id)
@@ -3940,7 +4115,7 @@ async def upload_payment_voucher(
 
 
 @app.get("/api/payment-vouchers/{voucher_id}/file")
-def get_payment_voucher_file(voucher_id: int, user: Dict[str, Any] = Depends(current_user)) -> FileResponse:
+def get_payment_voucher_file(voucher_id: int, user: Dict[str, Any] = Depends(current_china_user)) -> FileResponse:
     with connect() as conn:
         row = conn.execute(
             """
@@ -3964,6 +4139,7 @@ def get_payment_voucher_file(voucher_id: int, user: Dict[str, Any] = Depends(cur
         media_type=row["mime_type"] or "application/octet-stream",
         filename=row["original_filename"] or path.name,
         content_disposition_type="inline",
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -4002,7 +4178,7 @@ def delete_payment_voucher(
 
 
 @app.get("/api/batches/{batch_id}/attachments")
-def list_batch_attachments(batch_id: int, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+def list_batch_attachments(batch_id: int, user: Dict[str, Any] = Depends(current_china_user)) -> Dict[str, Any]:
     with connect() as conn:
         require_batch(conn, batch_id)
         access_sql, access_params = sheet_access_filter(conn, user, "payment_requests.source_sheet")
@@ -4022,7 +4198,7 @@ def list_batch_attachments(batch_id: int, user: Dict[str, Any] = Depends(current
 def list_attachments(
     batch_id: int,
     request_id: int,
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> Dict[str, Any]:
     with connect() as conn:
         require_batch(conn, batch_id)
@@ -4144,7 +4320,7 @@ def delete_attachment(
 
 
 @app.get("/api/attachments/{attachment_id}/file")
-def get_attachment_file(attachment_id: int, user: Dict[str, Any] = Depends(current_user)) -> FileResponse:
+def get_attachment_file(attachment_id: int, user: Dict[str, Any] = Depends(current_china_user)) -> FileResponse:
     with connect() as conn:
         row = conn.execute(
             """
@@ -4167,6 +4343,7 @@ def get_attachment_file(attachment_id: int, user: Dict[str, Any] = Depends(curre
         path,
         media_type=attachment.get("mime_type") or "application/octet-stream",
         filename=attachment.get("original_filename") or path.name,
+        headers={"Cache-Control": "private, no-store"},
         content_disposition_type=(
             "inline"
             if attachment.get("attachment_type") == "image"
@@ -7920,9 +8097,8 @@ def get_batch_operation_status(
 def start_mexico_tracking_sync(
     only_if_stale_seconds: int = Query(default=300, ge=0, le=86400),
     trigger_type: str = Query(default="manual", pattern="^(manual|automatic)$"),
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> Any:
-    mexico_tracking_participant_name(user)
     with connect() as conn:
         run, reused = acquire_or_reuse_mexico_sync_run(
             conn,
@@ -7936,34 +8112,34 @@ def start_mexico_tracking_sync(
         _submit_mexico_sync_task(str(run["id"]), user)
     return JSONResponse(
         status_code=202,
-        content={"status": run["status"], "reused": reused, "run": run},
+        content={"status": run["status"], "reused": reused, "run": mexico_sync_run_for_user(run, user)},
     )
 
 
 @app.get("/api/mexico-tracking/sync-runs/{run_id}")
 def get_mexico_tracking_sync_status(
     run_id: str,
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> Dict[str, Any]:
-    mexico_tracking_participant_name(user)
     with connect() as conn:
         try:
             run = get_mexico_sync_run(conn, run_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="墨西哥同步任务不存在")
-    return {"run": run}
+    return {"run": mexico_sync_run_for_user(run, user)}
 
 
 @app.get("/api/mexico-tracking/summary")
 def get_mexico_tracking_summary(
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    company_sheet_id: Optional[int] = Query(default=None, ge=0),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> Dict[str, Any]:
-    participant_name = mexico_tracking_participant_name(user)
     with connect() as conn:
         return {
             "summary": summarize_mexico_tracking(
                 conn,
-                participant_name=participant_name,
+                **mexico_tracking_access(conn, user),
+                company_sheet_id=company_sheet_id,
                 include_review=user["role"] == ROLE_ADMIN,
             )
         }
@@ -7971,37 +8147,40 @@ def get_mexico_tracking_summary(
 
 @app.get("/api/mexico-tracking/filter-options")
 def get_mexico_tracking_filter_options(
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    company_sheet_id: Optional[int] = Query(default=None, ge=0),
+    view: str = Query(default="pending", pattern="^(pending|history)$"),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> Dict[str, Any]:
-    participant_name = mexico_tracking_participant_name(user)
     with connect() as conn:
         return {
             "options": mexico_tracking_filter_options(
                 conn,
-                participant_name=participant_name,
+                **mexico_tracking_access(conn, user),
+                company_sheet_id=company_sheet_id,
+                view=view,
             )
         }
 
 
 @app.get("/api/mexico-tracking/approver-stats")
 def get_mexico_approver_stats(
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    company_sheet_id: Optional[int] = Query(default=None, ge=0),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> Dict[str, Any]:
-    participant_name = mexico_tracking_participant_name(user)
     with connect() as conn:
         return {
             "items": summarize_mexico_approvers(
                 conn,
-                participant_name=participant_name,
+                **mexico_tracking_access(conn, user),
+                company_sheet_id=company_sheet_id,
             )
         }
 
 
 @app.get("/api/mexico-tracking/settings")
 def get_mexico_settings(
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> Dict[str, Any]:
-    mexico_tracking_participant_name(user)
     with connect() as conn:
         return {"settings": get_mexico_tracking_settings(conn)}
 
@@ -8009,7 +8188,7 @@ def get_mexico_settings(
 @app.put("/api/mexico-tracking/settings")
 def save_mexico_settings(
     payload: MexicoTrackingSettingsIn,
-    user: Dict[str, Any] = Depends(require_roles(ROLE_ADMIN)),
+    user: Dict[str, Any] = Depends(require_roles(ROLE_ADMIN, china=False)),
 ) -> Dict[str, Any]:
     with connect() as conn:
         old_settings = get_mexico_tracking_settings(conn)
@@ -8034,6 +8213,78 @@ def save_mexico_settings(
     return {"settings": settings}
 
 
+@contextmanager
+def mexico_sheet_write(user: Dict[str, Any]):
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        actor = conn.execute(
+            "SELECT * FROM users WHERE id = ? AND active = 1 AND deleted_at IS NULL", (user["id"],),
+        ).fetchone()
+        if not actor or not can_manage_mexico_sheets(actor):
+            raise HTTPException(status_code=403, detail="无权维护墨西哥分公司 Sheet")
+        try:
+            yield conn
+        except MexicoSheetConflict as exc:
+            raise HTTPException(status_code=409, detail={"code": "VERSION_CONFLICT", "message": str(exc)}) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="分公司 Sheet 或审批记录不存在") from exc
+
+
+@app.get("/api/mexico-tracking/sheets")
+def get_mexico_company_sheets(user: Dict[str, Any] = Depends(current_mexico_user)) -> Dict[str, Any]:
+    with connect() as conn:
+        return {"sheets": list_mexico_company_sheets(
+            conn, **mexico_tracking_access(conn, user), can_manage=can_manage_mexico_sheets(user),
+        )}
+
+
+@app.post("/api/mexico-tracking/sheets")
+def add_mexico_company_sheet(
+    payload: MexicoSheetIn, user: Dict[str, Any] = Depends(current_mexico_user),
+) -> Dict[str, Any]:
+    with mexico_sheet_write(user) as conn:
+        return {"sheet": create_mexico_company_sheet(conn, name=payload.name, actor_id=user["id"])}
+
+
+@app.post("/api/mexico-tracking/sheets/move")
+def move_mexico_approvals_to_sheet(
+    payload: MexicoSheetMoveIn, user: Dict[str, Any] = Depends(current_mexico_user),
+) -> Dict[str, Any]:
+    rows = {row.id: row.version for row in payload.rows}
+    if len(rows) != len(payload.rows):
+        raise HTTPException(status_code=400, detail="不能重复选择同一笔审批")
+    with mexico_sheet_write(user) as conn:
+        moved = move_mexico_company_approvals(
+            conn, rows=rows, target_sheet_id=payload.target_sheet_id, actor_id=user["id"],
+        )
+    return {"moved": moved}
+
+
+@app.patch("/api/mexico-tracking/sheets/{sheet_id}")
+def update_mexico_company_sheet(
+    sheet_id: int, payload: MexicoSheetRenameIn, user: Dict[str, Any] = Depends(current_mexico_user),
+) -> Dict[str, Any]:
+    with mexico_sheet_write(user) as conn:
+        sheet = rename_mexico_company_sheet(
+            conn, sheet_id, name=payload.name, expected_version=payload.expected_version, actor_id=user["id"],
+        )
+    return {"sheet": sheet}
+
+
+@app.delete("/api/mexico-tracking/sheets/{sheet_id}")
+def remove_mexico_company_sheet(
+    sheet_id: int, payload: MexicoSheetDeleteIn, user: Dict[str, Any] = Depends(current_mexico_user),
+) -> Dict[str, Any]:
+    with mexico_sheet_write(user) as conn:
+        moved = delete_mexico_company_sheet(
+            conn, sheet_id, target_sheet_id=payload.target_sheet_id,
+            expected_version=payload.expected_version, actor_id=user["id"],
+        )
+    return {"moved": moved}
+
+
 @app.get("/api/mexico-tracking")
 def get_mexico_tracking_list(
     view: str = Query(default="pending", pattern="^(pending|history|review)$"),
@@ -8041,6 +8292,7 @@ def get_mexico_tracking_list(
     page_size: int = Query(default=50, ge=1, le=100),
     keyword: Optional[str] = Query(default=None),
     company: Optional[str] = Query(default=None),
+    company_sheet_id: Optional[int] = Query(default=None, ge=0),
     source_type: Optional[str] = Query(default=None),
     applicant: Optional[str] = Query(default=None),
     approver: Optional[str] = Query(default=None),
@@ -8048,9 +8300,8 @@ def get_mexico_tracking_list(
     warning: Optional[str] = Query(default=None),
     request_date_from: Optional[str] = Query(default=None),
     request_date_to: Optional[str] = Query(default=None),
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> Dict[str, Any]:
-    participant_name = mexico_tracking_participant_name(user)
     if view == "review" and user["role"] != ROLE_ADMIN:
         raise HTTPException(status_code=403, detail="仅管理员可查看地区待核对记录")
     with connect() as conn:
@@ -8060,7 +8311,8 @@ def get_mexico_tracking_list(
                 view=view,
                 page=page,
                 page_size=page_size,
-                participant_name=participant_name,
+                **mexico_tracking_access(conn, user),
+                company_sheet_id=company_sheet_id,
                 keyword=keyword,
                 company=company,
                 source_type=source_type,
@@ -8079,7 +8331,7 @@ def get_mexico_tracking_list(
 def resolve_mexico_region(
     tracking_id: int,
     payload: MexicoRegionResolutionIn,
-    user: Dict[str, Any] = Depends(require_roles(ROLE_ADMIN)),
+    user: Dict[str, Any] = Depends(require_roles(ROLE_ADMIN, china=False)),
 ) -> Dict[str, Any]:
     with connect() as conn:
         try:
@@ -8116,36 +8368,37 @@ def resolve_mexico_region(
 @app.get("/api/mexico-tracking/{tracking_id}")
 def get_mexico_tracking_item(
     tracking_id: int,
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> Dict[str, Any]:
-    participant_name = mexico_tracking_participant_name(user)
     with connect() as conn:
         try:
             item = get_mexico_tracking_detail(
                 conn,
                 tracking_id,
-                participant_name=participant_name,
+                **mexico_tracking_access(conn, user),
                 allow_review=user["role"] == ROLE_ADMIN,
             )
         except KeyError:
             raise HTTPException(status_code=404, detail="墨西哥审批记录不存在")
         except PermissionError:
             raise HTTPException(status_code=404, detail="墨西哥审批记录不存在")
+    if user["role"] != ROLE_ADMIN:
+        item["linked_requests"] = []
+        item.pop("linked_request_id", None)
     return {"item": item}
 
 
 @app.post("/api/mexico-tracking/{tracking_id}/attachments/sync")
 def sync_mexico_tracking_row_attachments(
     tracking_id: int,
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> JSONResponse:
-    participant_name = mexico_tracking_participant_name(user)
     with connect() as conn:
         try:
             detail = get_mexico_tracking_detail(
                 conn,
                 tracking_id,
-                participant_name=participant_name,
+                **mexico_tracking_access(conn, user),
                 allow_review=user["role"] == ROLE_ADMIN,
             )
         except KeyError:
@@ -8170,7 +8423,7 @@ def sync_mexico_tracking_row_attachments(
     return JSONResponse(
         status_code=202,
         content={
-            "run": run,
+            "run": mexico_sync_run_for_user(run, user),
             "reused": reused,
             "attachment_status": attachment_status,
         },
@@ -8181,15 +8434,14 @@ def sync_mexico_tracking_row_attachments(
 def get_mexico_tracking_attachment(
     tracking_id: int,
     attachment_id: int,
-    user: Dict[str, Any] = Depends(require_roles(*ALL_ROLES)),
+    user: Dict[str, Any] = Depends(current_mexico_user),
 ) -> FileResponse:
-    participant_name = mexico_tracking_participant_name(user)
     with connect() as conn:
         try:
             get_mexico_tracking_detail(
                 conn,
                 tracking_id,
-                participant_name=participant_name,
+                **mexico_tracking_access(conn, user),
                 allow_review=user["role"] == ROLE_ADMIN,
             )
         except (KeyError, PermissionError):
@@ -8214,6 +8466,7 @@ def get_mexico_tracking_attachment(
         path,
         media_type=mime_type,
         filename=file_name,
+        headers={"Cache-Control": "private, no-store"},
         content_disposition_type=(
             "inline" if mime_type.startswith("image/") or mime_type == "application/pdf" else "attachment"
         ),
@@ -8608,7 +8861,7 @@ def export_batch(
     execution_region: str = "",
     dingtalk_auto_import_day: str = "",
     dingtalk_review_pending: bool = False,
-    user: Dict[str, Any] = Depends(current_user),
+    user: Dict[str, Any] = Depends(current_china_user),
 ) -> StreamingResponse:
     with connect() as conn:
         batch = require_batch(conn, batch_id)
@@ -8723,7 +8976,7 @@ def export_batch(
     return StreamingResponse(
         iter([content]),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}", "Cache-Control": "private, no-store"},
     )
 
 
@@ -8748,13 +9001,25 @@ def list_audit(
 
 
 @app.get("/api/admin/users")
-def list_users(user: Dict[str, Any] = Depends(require_roles(*GENERAL_MANAGER_ROLES))) -> Dict[str, Any]:
+def list_users(user: Dict[str, Any] = Depends(require_user_management)) -> Dict[str, Any]:
     with connect() as conn:
-        rows = conn.execute("SELECT * FROM users WHERE deleted_at IS NULL ORDER BY id").fetchall()
+        administrator = user["role"] == ROLE_ADMIN
+        rows = conn.execute(
+            """
+            SELECT * FROM users WHERE deleted_at IS NULL
+              AND (? OR (china_access = 1 AND mexico_access_scope = 'none' AND role <> 'admin'))
+            ORDER BY id
+            """,
+            (administrator,),
+        ).fetchall()
         groups_by_source = sheet_permission_display_groups(conn)
         public_users = [admin_user_public(conn, row, groups_by_source) for row in rows]
         sheets = available_sheet_names(conn)
-    return {"users": public_users, "available_sheets": sheets, "available_sheet_groups": list(DINGTALK_WORKBENCH_SHEETS)}
+        mexico_sheets = list_mexico_company_sheets(conn, can_manage=True) if administrator else []
+    return {
+        "users": public_users, "available_sheets": sheets, "available_sheet_groups": list(DINGTALK_WORKBENCH_SHEETS),
+        "available_mexico_sheets": mexico_sheets,
+    }
 
 
 @contextmanager
@@ -8770,27 +9035,35 @@ def user_identity_conflicts():
 
 
 @app.post("/api/admin/users")
-def create_user(payload: UserIn, user: Dict[str, Any] = Depends(require_roles(*GENERAL_MANAGER_ROLES))) -> Dict[str, Any]:
-    validate_user_role(payload.role)
+def create_user(payload: UserIn, user: Dict[str, Any] = Depends(require_user_management)) -> Dict[str, Any]:
     mode = auth_mode()
     mexico_access_scope, mexico_identity_name = validate_mexico_user_access(
         payload.mexico_access_scope,
         payload.mexico_identity_name,
     )
+    validate_workspaces(payload.role, payload.china_access, mexico_access_scope)
+    if user["role"] != ROLE_ADMIN and (
+        not payload.china_access or payload.role == ROLE_ADMIN
+        or mexico_access_scope != "none" or payload.mexico_sheet_ids is not None or payload.mexico_sheet_manage
+    ):
+        raise HTTPException(status_code=403, detail="仅管理员可分配工作台权限")
     if not payload.username.strip() or not payload.display_name.strip():
         raise HTTPException(status_code=400, detail="账号和姓名不能为空")
     if mode != "eims" and not payload.password:
         raise HTTPException(status_code=400, detail="初始密码不能为空")
     initial_password = secrets.token_urlsafe(32) if mode == "eims" else str(payload.password)
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        sheet_ids = validate_mexico_sheet_grants(conn, payload.mexico_sheet_ids, mexico_access_scope)
+        sheet_manage = can_assign_mexico_sheet_management(mexico_access_scope, sheet_ids is not None, payload.mexico_sheet_manage)
         with user_identity_conflicts():
             cursor = conn.execute(
                 """
                 INSERT INTO users (
                     username, password_hash, role, display_name, active,
-                    mexico_access_scope, mexico_identity_name, dingtalk_user_id, created_at
+                    china_access, mexico_access_scope, mexico_identity_name, mexico_sheet_manage, dingtalk_user_id, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload.username.strip(),
@@ -8798,12 +9071,16 @@ def create_user(payload: UserIn, user: Dict[str, Any] = Depends(require_roles(*G
                     payload.role,
                     payload.display_name.strip(),
                     int(payload.active),
+                    int(payload.china_access),
                     mexico_access_scope,
                     mexico_identity_name,
+                    int(sheet_manage),
                     (payload.dingtalk_user_id or "").strip() or None,
                     now_iso(),
                 ),
             )
+        if sheet_ids is not None:
+            replace_mexico_sheet_grants(conn, int(cursor.lastrowid), sheet_ids)
         replace_user_sheet_permissions(
             conn,
             int(cursor.lastrowid),
@@ -8820,8 +9097,15 @@ def create_user(payload: UserIn, user: Dict[str, Any] = Depends(require_roles(*G
 
 
 @app.patch("/api/admin/users/{user_id}")
-def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends(require_roles(*GENERAL_MANAGER_ROLES))) -> Dict[str, Any]:
-    updates = payload.dict(exclude_unset=True)
+def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends(require_user_management)) -> Dict[str, Any]:
+    updates = payload.model_dump(exclude_unset=True)
+    has_mexico_sheet_update = "mexico_sheet_ids" in updates
+    mexico_sheet_ids = updates.pop("mexico_sheet_ids", None)
+    if user["role"] != ROLE_ADMIN and (
+        has_mexico_sheet_update
+        or {"china_access", "mexico_access_scope", "mexico_identity_name", "mexico_sheet_manage"} & updates.keys()
+    ):
+        raise HTTPException(status_code=403, detail="仅管理员可分配工作台权限")
     sheet_permissions = updates.pop("sheet_permissions", None)
     sheet_group_changes = updates.pop("sheet_group_changes", None) or {}
     if "dingtalk_user_id" in updates:
@@ -8834,15 +9118,17 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
             updates["password_hash"] = hash_password(password)
     if "active" in updates:
         updates["active"] = int(updates["active"])
-    if not updates and sheet_permissions is None and not sheet_group_changes:
+    if not updates and sheet_permissions is None and not sheet_group_changes and not has_mexico_sheet_update:
         raise HTTPException(status_code=400, detail="没有需要更新的字段")
     allowed = {
         "password_hash",
         "role",
         "display_name",
         "active",
+        "china_access",
         "mexico_access_scope",
         "mexico_identity_name",
+        "mexico_sheet_manage",
         "dingtalk_user_id",
     }
     with connect() as conn:
@@ -8850,6 +9136,7 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
         old = conn.execute("SELECT * FROM users WHERE id = ? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not old:
             raise HTTPException(status_code=404, detail="用户不存在")
+        ensure_can_change_user(conn, old, user, updates)
         if "mexico_access_scope" in updates or "mexico_identity_name" in updates:
             normalized_scope, normalized_identity = validate_mexico_user_access(
                 updates.get("mexico_access_scope", old["mexico_access_scope"]),
@@ -8857,13 +9144,24 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
             )
             updates["mexico_access_scope"] = normalized_scope
             updates["mexico_identity_name"] = normalized_identity
+        scope = updates.get("mexico_access_scope", old["mexico_access_scope"])
+        validate_workspaces(updates.get("role", old["role"]), updates.get("china_access", bool(old["china_access"])), scope)
+        restricted = bool(old["mexico_sheets_restricted"])
+        if has_mexico_sheet_update:
+            mexico_sheet_ids = validate_mexico_sheet_grants(conn, mexico_sheet_ids, scope)
+            restricted = mexico_sheet_ids is not None
+        if "mexico_sheet_manage" in updates:
+            updates["mexico_sheet_manage"] = int(can_assign_mexico_sheet_management(
+                scope, restricted, bool(updates["mexico_sheet_manage"]),
+            ))
+        elif old["mexico_sheet_manage"] and (scope != "all" or restricted):
+            updates["mexico_sheet_manage"] = 0
         columns = [key for key in updates if key in allowed]
-        if not columns and sheet_permissions is None and not sheet_group_changes:
+        if not columns and sheet_permissions is None and not sheet_group_changes and not has_mexico_sheet_update:
             raise HTTPException(status_code=400, detail="没有需要更新的字段")
         old_public = user_public_with_permissions(conn, old)
         old_public["dingtalk_user_id"] = old["dingtalk_user_id"]
         old_public["sheet_group_overrides"] = load_user_sheet_group_overrides(conn, user_id)
-        ensure_can_change_user(conn, old, user, updates)
         if "display_name" in updates:
             updates["display_name"] = str(updates["display_name"]).strip()
         if columns:
@@ -8879,6 +9177,8 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
             replace_user_sheet_permissions(conn, user_id, sheet_permissions, int(user["id"]))
         if sheet_group_changes:
             save_sheet_group_changes(conn, user_id, sheet_group_changes)
+        if has_mexico_sheet_update:
+            replace_mexico_sheet_grants(conn, user_id, mexico_sheet_ids)
         if "active" in updates and updates["active"] == 0:
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -8899,13 +9199,15 @@ def update_user(user_id: int, payload: UserPatch, user: Dict[str, Any] = Depends
 
 
 @app.post("/api/admin/users/{user_id}/reset-password")
-def reset_user_password(user_id: int, user: Dict[str, Any] = Depends(require_roles(*GENERAL_MANAGER_ROLES))) -> Dict[str, Any]:
+def reset_user_password(user_id: int, user: Dict[str, Any] = Depends(require_user_management)) -> Dict[str, Any]:
     if auth_mode() == "eims":
         raise HTTPException(status_code=403, detail="SSO 模式下不能重置本地密码")
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         old = conn.execute("SELECT * FROM users WHERE id = ? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not old:
             raise HTTPException(status_code=404, detail="用户不存在")
+        ensure_can_change_user(conn, old, user, {})
         conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(DEFAULT_RESET_PASSWORD), user_id))
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         audit_new_value = user_public_with_permissions(conn, row)
@@ -8915,8 +9217,9 @@ def reset_user_password(user_id: int, user: Dict[str, Any] = Depends(require_rol
 
 
 @app.delete("/api/admin/users/{user_id}")
-def delete_user(user_id: int, user: Dict[str, Any] = Depends(require_roles(*GENERAL_MANAGER_ROLES))) -> Dict[str, str]:
+def delete_user(user_id: int, user: Dict[str, Any] = Depends(require_user_management)) -> Dict[str, str]:
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         old = conn.execute("SELECT * FROM users WHERE id = ? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not old:
             raise HTTPException(status_code=404, detail="用户不存在")
@@ -8930,7 +9233,7 @@ def delete_user(user_id: int, user: Dict[str, Any] = Depends(require_roles(*GENE
 
 
 @app.get("/api/admin/dictionaries")
-def list_dictionaries(user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+def list_dictionaries(user: Dict[str, Any] = Depends(current_china_user)) -> Dict[str, Any]:
     with connect() as conn:
         rows = conn.execute("SELECT * FROM dictionaries ORDER BY kind, value").fetchall()
     return {"dictionaries": rows_to_dicts(rows)}

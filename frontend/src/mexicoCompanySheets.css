@@ -1,0 +1,64 @@
+.mx-sheet-directory, .mx-amount-summary, .mx-batch-move {
+  min-width: 0;
+  padding: 14px 18px;
+  border: 1px solid #dce5e4;
+  border-radius: 9px;
+  background: #fff;
+}
+.mx-sheet-heading, .mx-sheet-heading > div, .mx-batch-move, .mx-batch-move label,
+.mx-amount-summary, .mx-sheet-list li, .mx-sheet-actions, .mx-sheet-dialog footer, .mx-detail-sheet {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.mx-sheet-heading, .mx-sheet-list li, .mx-detail-sheet { justify-content: space-between; }
+.mx-sheet-heading button, .mx-company-tabs button { display: inline-flex; align-items: center; gap: 7px; }
+.mx-company-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 6px 2px;
+  margin-top: 7px;
+  overflow-x: auto;
+}
+.mx-company-tabs button { flex: 0 0 auto; }
+.mx-company-tabs button[aria-pressed="true"] { background: #e4f2ed; border-color: #408b74; color: #145a43; }
+.mx-company-tabs b { font-variant-numeric: tabular-nums; }
+.mx-amount-summary { background: #eff6f2; gap: 8px 22px; }
+.mx-amount-summary strong { font-variant-numeric: tabular-nums; font-size: 17px; }
+.mx-amount-summary small { color: #765721; }
+.mx-batch-move label { display: inline-flex; }
+.mx-batch-move input[type="checkbox"], .mexico-tracking-page input.mx-row-check { width: 18px; height: 18px; flex: 0 0 auto; accent-color: #217969; }
+.mexico-tracking-page input.mx-row-check { vertical-align: middle; margin: 0 5px 3px 0; }
+.mx-sheet-dialog { width: min(600px, calc(100vw - 28px)); }
+.mx-sheet-dialog form { display: grid; gap: 15px; }
+.mx-sheet-dialog label, .mx-detail-sheet > div { display: grid; gap: 6px; }
+.mx-sheet-dialog p { margin: 0; }
+.mx-sheet-dialog footer { justify-content: flex-end; }
+.mx-sheet-list { padding: 0; margin: 0; max-height: 52dvh; overflow-y: auto; list-style: none; }
+.mx-sheet-list li { padding: 11px 0; border-bottom: 1px solid #dce5e4; }
+.mx-sheet-list li > div:first-child { min-width: 0; display: grid; gap: 4px; }
+.mx-sheet-list .mx-sheet-open { padding: 0; border: 0; justify-self: start; color: #186a58; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.mx-sheet-list small, .mx-detail-sheet small { color: #556d68; }
+.mexico-tracking-page .modal-backdrop:has(.mx-sheet-dialog) { z-index: 1230; }
+.mexico-tracking-page .mx-sheet-dialog .mx-destructive { color: #943a31; background: #fff0ed; border-color: #e5bab2; }
+@media (max-width: 650px) {
+  .mx-sheet-directory, .mx-amount-summary, .mx-batch-move { padding: 10px 12px; }
+  .mx-sheet-heading { align-items: flex-start; }
+  .mx-sheet-dialog { max-height: 90dvh; padding: 14px; }
+  .mx-company-tabs button, .mx-sheet-heading button, .mx-batch-move button { min-height: 40px; }
+}
+.mx-sheet-heading button, .mx-sheet-actions button, .mx-company-tabs button, .mx-batch-move button,
+.mx-detail-sheet button, .mx-sheet-dialog footer button {
+  border: 1px solid #cbdad5;
+  border-radius: 6px;
+  padding: 7px 11px;
+  background: #fff;
+  color: #314b43;
+  font-weight: 600;
+}
+.mx-sheet-dialog footer button.primary { background: #1e8272; color: #fff; border-color: #1e8272; }
+.mx-company-tabs button b { font-size: 12px; }
+@media (min-width: 981px) {
+  .mexico-tracking-page .mexico-filter-main { grid-template-columns: minmax(240px, 1.8fr) minmax(170px, 1fr) auto auto; }
+}

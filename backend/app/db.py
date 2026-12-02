@@ -33,11 +33,14 @@ def now_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
+    from .mexico_sheets import register_mexico_sheet_functions
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.create_function("workbench_sheet", 2, workbench_sheet_name, deterministic=True)
     conn.create_function("workbench_registered_sheet", 2, workbench_registered_sheet, deterministic=True)
+    register_mexico_sheet_functions(conn)
     conn.execute("PRAGMA busy_timeout = 15000")
     conn.execute("PRAGMA synchronous = FULL")
     conn.execute("PRAGMA foreign_keys = ON")
@@ -531,6 +534,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
     from .mexico_tracking import backfill_request_regions, ensure_mexico_tracking_schema
 
     ensure_mexico_tracking_schema(conn)
+    ensure_workspace_access_schema(conn)
     migration_key = "mexico_request_region_backfill_v1"
     if not conn.execute(
         "SELECT 1 FROM schema_migrations WHERE key = ?",
@@ -565,6 +569,46 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             "INSERT INTO schema_migrations (key, applied_at) VALUES (?, ?)",
             (isolation_key, now_iso()),
         )
+
+
+def ensure_workspace_access_schema(conn: sqlite3.Connection) -> None:
+    ensure_column(conn, "users", "china_access", "INTEGER NOT NULL DEFAULT 1 CHECK(china_access IN (0, 1))")
+    ensure_column(conn, "users", "mexico_sheets_restricted", "INTEGER NOT NULL DEFAULT 0 CHECK(mexico_sheets_restricted IN (0, 1))")
+    ensure_column(conn, "users", "mexico_sheet_manage", "INTEGER NOT NULL DEFAULT 0 CHECK(mexico_sheet_manage IN (0, 1))")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_mexico_sheet_permissions (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            sheet_id INTEGER NOT NULL REFERENCES mexico_company_sheets(id) ON DELETE CASCADE,
+            PRIMARY KEY (user_id, sheet_id)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_user_mexico_sheet_permissions_sheet "
+        "ON user_mexico_sheet_permissions(sheet_id)"
+    )
+    migration = "workspace_access_v1"
+    if conn.execute("SELECT 1 FROM schema_migrations WHERE key = ?", (migration,)).fetchone():
+        return
+    # Accounts originally created for Mexico have a distinct audit entry.
+    # The provisioning script also updated existing China accounts, which retain their existing access.
+    conn.execute(
+        """
+        UPDATE users SET china_access = 0
+        WHERE role IN ('business', 'finance') AND mexico_access_scope IN ('all', 'participant')
+          AND EXISTS (
+              SELECT 1 FROM audit_logs AS log
+              WHERE log.entity_id = users.id AND log.entity_type = 'user' AND log.action = 'user.create'
+                AND log.reason = 'mexico approval access provisioning'
+          )
+          AND NOT EXISTS (SELECT 1 FROM user_sheet_permissions WHERE user_id = users.id)
+          AND NOT EXISTS (
+              SELECT 1 FROM user_workbench_sheet_permissions WHERE user_id = users.id AND allowed = 1
+          )
+        """
+    )
+    conn.execute("INSERT INTO schema_migrations (key, applied_at) VALUES (?, ?)", (migration, now_iso()))
 
 
 ERP_OWNERSHIP_ERROR = "ERP_PAYMENT_OWNERSHIP_LOCKED"

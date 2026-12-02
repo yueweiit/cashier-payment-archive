@@ -23,6 +23,8 @@ import {
 } from "lucide-react";
 import {
   api,
+  scopedApiUrl,
+  type MexicoCompanySheet,
   MexicoApproverStat,
   MexicoSyncRun,
   MexicoTrackingDetail,
@@ -41,9 +43,11 @@ import {
   copyTextWithFallback,
   formatOriginalMoney,
   mexicoCompanyLabel,
+  mexicoSheetLabel,
   mexicoSourceLabel,
   mexicoSyncPhaseLabel,
 } from "./mexicoTracking";
+import { MexicoAmountSummary, MexicoMoveDialog, MexicoSheetDirectory, type MoveApproval } from "./MexicoCompanySheets";
 
 type Props = {
   user: User;
@@ -156,14 +160,20 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   const { language, t } = useLanguage();
   const [mode, setMode] = useState<MexicoPageMode>("list");
   const [view, setView] = useState<MexicoTrackingView>("pending");
+  const [sheetId, setSheetId] = useState<number | undefined>();
+  const [sheets, setSheets] = useState<MexicoCompanySheet[]>([]);
+  const [checkedIds, setCheckedIds] = useState<number[]>([]);
+  const [moveRows, setMoveRows] = useState<MoveApproval[] | null>(null);
   const [filters, setFilters] = useState<Filters>(emptyFilters);
   const [appliedFilters, setAppliedFilters] = useState<Filters>(emptyFilters);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [listResult, setListResult] = useState<{
-    view: MexicoTrackingView;
+    params: MexicoTrackingListParams;
     items: MexicoTrackingItem[];
     pages: number;
     total: number;
+    amountTotals: Array<{ currency: string; amount: number }>;
+    unverified: number;
   } | null>(null);
   const [summary, setSummary] = useState<MexicoTrackingSummary>(emptySummary);
   const [options, setOptions] = useState<MexicoTrackingFilterOptions>(emptyOptions);
@@ -180,6 +190,8 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   const [syncRun, setSyncRun] = useState<MexicoSyncRun | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const requestSequence = useRef(0);
+  const overviewSequence = useRef(0);
+  const statsSequence = useRef(0);
   const detailSelection = useRef<number | null>(null);
   const detailRequestSequence = useRef(0);
   const autoSyncStarted = useRef(false);
@@ -187,12 +199,13 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   const lastRefreshedStateCommit = useRef<string | null>(null);
 
   const canAdmin = user.role === "admin";
+  const canManage = Boolean(user.mexico_sheet_manage);
+  const preview = Boolean(user.permission_preview);
   const historyView = view === "history";
-  const visibleList = listResult?.view === view ? listResult : null;
-  const { items = [], pages = 1, total = 0 } = visibleList ?? {};
 
   const listParams = useMemo(() => ({
     view,
+    company_sheet_id: sheetId,
     page,
     page_size: 50,
     keyword: appliedFilters.keyword,
@@ -204,7 +217,10 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
     warning: appliedFilters.warning,
     request_date_from: appliedFilters.requestDateFrom,
     request_date_to: appliedFilters.requestDateTo,
-  } satisfies MexicoTrackingListParams), [view, page, appliedFilters]);
+  } satisfies MexicoTrackingListParams), [view, sheetId, page, appliedFilters]);
+  const visibleList = listResult?.params === listParams ? listResult : null;
+  const { items = [], pages = 1, total = 0 } = visibleList ?? {};
+  const checkedRows = items.filter((item) => checkedIds.includes(item.id));
 
   const currentListParams = useRef(listParams);
   useLayoutEffect(() => {
@@ -220,8 +236,11 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
     try {
       const response = await api.mexicoTrackingList(params);
       if (!stillCurrent()) return;
-      setListResult({ view: params.view, items: response.items, pages: response.pages, total: response.total });
-      if (response.page > response.pages) setPage(response.pages);
+      setListResult({ params, items: response.items, pages: response.pages, total: response.total,
+        amountTotals: response.amount_totals, unverified: response.unverified_amount_count });
+      setCheckedIds([]);
+      const lastPage = Math.max(1, response.pages);
+      if (params.page > lastPage) setPage(lastPage);
     } catch (reason) {
       if (stillCurrent()) setError((reason as Error).message);
     } finally {
@@ -230,35 +249,45 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   }, []);
 
   const loadOverview = useCallback(async () => {
+    const sequence = ++overviewSequence.current;
+    const { company_sheet_id, view } = currentListParams.current;
     try {
-      const [summaryResponse, optionsResponse, settingsResponse] = await Promise.all([
-        api.mexicoTrackingSummary(),
-        api.mexicoTrackingFilterOptions(),
+      const [summaryResponse, optionsResponse, settingsResponse, sheetResponse] = await Promise.all([
+        api.mexicoTrackingSummary(company_sheet_id),
+        api.mexicoTrackingFilterOptions(company_sheet_id, view),
         api.mexicoTrackingSettings(),
+        api.mexicoCompanySheets(),
       ]);
+      if (sequence !== overviewSequence.current || currentListParams.current.company_sheet_id !== company_sheet_id || currentListParams.current.view !== view) return;
+      setSheets(sheetResponse.sheets);
+      if (company_sheet_id !== undefined && !sheetResponse.sheets.some((entry) => entry.id === company_sheet_id)) setSheetId(undefined);
       setSummary(summaryResponse.summary);
       setOptions(optionsResponse.options);
       setSettings(settingsResponse.settings);
+      return sheetResponse.sheets;
     } catch (reason) {
-      setError((reason as Error).message);
+      if (sequence === overviewSequence.current) setError((reason as Error).message);
     }
   }, []);
 
   const loadApproverStats = useCallback(async () => {
+    const sequence = ++statsSequence.current;
+    const { company_sheet_id } = currentListParams.current;
     setApproverStatsLoading(true);
     setApproverStatsError("");
     try {
-      const response = await api.mexicoTrackingApproverStats();
-      setApproverStats(response.items);
+      const response = await api.mexicoTrackingApproverStats(company_sheet_id);
+      if (sequence === statsSequence.current && company_sheet_id === currentListParams.current.company_sheet_id) setApproverStats(response.items);
     } catch (reason) {
-      setApproverStatsError((reason as Error).message);
+      if (sequence === statsSequence.current) setApproverStatsError((reason as Error).message);
     } finally {
-      setApproverStatsLoading(false);
+      if (sequence === statsSequence.current) setApproverStatsLoading(false);
     }
   }, []);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadList(), loadOverview(), loadApproverStats()]);
+    const [, refreshedSheets] = await Promise.all([loadList(), loadOverview(), loadApproverStats()]);
+    return refreshedSheets;
   }, [loadApproverStats, loadList, loadOverview]);
 
   const selectDetail = useCallback((id: number | null) => {
@@ -297,13 +326,14 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
 
   useEffect(() => {
     loadOverview();
-  }, [loadOverview]);
+  }, [loadOverview, sheetId, view]);
 
   useEffect(() => {
     loadApproverStats();
-  }, [loadApproverStats]);
+  }, [loadApproverStats, sheetId]);
 
   const startSync = useCallback(async (manual: boolean) => {
+    if (preview) return;
     try {
       const response = await api.startMexicoTrackingSync(manual ? 0 : 300, manual ? "manual" : "automatic");
       setSyncRun(response.run);
@@ -316,7 +346,7 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
     } catch (reason) {
       if (manual) setMessage((reason as Error).message);
     }
-  }, [refreshAll, setMessage, t]);
+  }, [preview, refreshAll, setMessage, t]);
 
   useEffect(() => {
     if (autoSyncStarted.current) return;
@@ -371,8 +401,34 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
       setError("");
     }
     setView(next);
+    if (next === "review") setSheetId(undefined);
+    setCheckedIds([]);
     setPage(1);
     selectDetail(null);
+  }
+
+  function selectSheet(id?: number) {
+    setSheetId(id);
+    setPage(1);
+    setCheckedIds([]);
+    setFilters(emptyFilters);
+    setAppliedFilters(emptyFilters);
+    selectDetail(null);
+    if (view === "review") setView("pending");
+  }
+
+  function rowCheckbox(item: MexicoTrackingItem) {
+    if (!canManage || view === "review") return null;
+    return <input type="checkbox" className="mx-row-check" aria-label={t(`选择 ${item.approval_no}`, `Seleccionar ${item.approval_no}`)}
+      checked={checkedIds.includes(item.id)} onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}
+      onChange={(event) => {
+        const checked = event.currentTarget.checked;
+        setCheckedIds((ids) => checked ? [...ids, item.id] : ids.filter((id) => id !== item.id));
+      }} />;
+  }
+
+  function rowCompanyLabel(item: MexicoTrackingItem) {
+    return view === "review" ? mexicoCompanyLabel(item) : mexicoSheetLabel(item.company_sheet_id, item.company_sheet_name, language);
   }
 
   function selectView(next: MexicoTrackingView) {
@@ -428,11 +484,9 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
   const attachmentSyncActive = Boolean(
     syncRun && ["querying_attachments", "syncing_attachments"].includes(syncRun.phase),
   );
-  const syncPercent = syncRun?.total_count
-    ? Math.min(100, Math.round((syncRun.processed_count / syncRun.total_count) * 100))
-    : syncRun?.attachment_total_count
-      ? Math.min(100, Math.round((syncRun.attachment_processed_count / syncRun.attachment_total_count) * 100))
-      : 0;
+  const syncTotal = (attachmentSyncActive ? syncRun?.attachment_total_count : syncRun?.total_count) ?? 0;
+  const syncProcessed = (attachmentSyncActive ? syncRun?.attachment_processed_count : syncRun?.processed_count) ?? 0;
+  const syncPercent = syncTotal > 0 ? Math.min(100, Math.round((syncProcessed / syncTotal) * 100)) : 0;
 
   return (
     <section className="mexico-tracking-page" data-page="mexico-tracking">
@@ -440,11 +494,10 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
         <div>
           <div className="mexico-eyebrow"><MapPin size={16} /> México</div>
           <h2>{t("墨西哥审批跟进", "Seguimiento de aprobaciones de México")}</h2>
-          <p>{t("只跟进流程进度，不参与中国应付统计或付款记账。", "Solo da seguimiento al flujo; no afecta los pagos ni las estadísticas de China.")}</p>
         </div>
         <div className="mexico-hero-actions">
           {canAdmin && <button className="icon-text" type="button" onClick={() => setSettingsOpen(true)}><Settings2 size={16} />{t("预警设置", "Configurar alertas")}</button>}
-          <button className="primary icon-text" type="button" disabled={syncActive} onClick={() => startSync(true)}>
+          <button className="primary icon-text" type="button" disabled={preview || syncActive} onClick={() => startSync(true)}>
             {syncActive ? <LoaderCircle className="spin" size={16} /> : <RefreshCcw size={16} />}
             {syncActive ? mexicoSyncPhaseLabel(syncRun?.phase, language) : t("同步钉钉审批", "Sincronizar DingTalk")}
           </button>
@@ -460,11 +513,9 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
                 ? t("附件正在后台处理", "Los archivos se procesan en segundo plano")
                 : mexicoSyncPhaseLabel(syncRun.phase, language)}
             </span>
-            <strong>{syncRun.phase === "syncing_attachments"
-              ? `${syncRun.attachment_processed_count}/${syncRun.attachment_total_count}`
-              : `${syncRun.processed_count}/${syncRun.total_count}`}</strong>
+            {syncTotal > 0 && <strong>{syncProcessed}/{syncTotal}</strong>}
           </div>
-          {syncActive && <div className="mexico-sync-progress"><span style={{ width: `${syncPercent}%` }} /></div>}
+          {syncActive && syncTotal > 0 && <div className="mexico-sync-progress"><span style={{ width: `${syncPercent}%` }} /></div>}
           {syncRun.error_message && <small>{syncRun.error_message}</small>}
         </div>
       )}
@@ -492,6 +543,8 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
         </button>
       </div>
 
+      {(view !== "review" || mode === "approvers") && <MexicoSheetDirectory sheets={sheets} selectedId={sheetId} history={historyView && mode === "list"}
+        canManage={canManage} preview={preview} onSelect={selectSheet} onChanged={refreshAll} notify={setMessage} />}
       {mode === "approvers" && (
         <section className="mexico-approver-stats">
           <header>
@@ -569,10 +622,6 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
             <Search size={17} />
             <input value={filters.keyword} onChange={(event) => setFilters((current) => ({ ...current, keyword: event.target.value }))} onKeyDown={(event) => event.key === "Enter" && applyFilters()} placeholder={t("搜索单号、申请人、摘要", "Buscar número, solicitante o concepto")} />
           </label>
-          <select value={filters.company} onChange={(event) => setFilters((current) => ({ ...current, company: event.target.value }))}>
-            <option value="">{t("全部子公司", "Todas las empresas")}</option>
-            {options.companies.map((value) => <option key={value}>{value}</option>)}
-          </select>
           <select value={filters.approver} onChange={(event) => setFilters((current) => ({ ...current, approver: event.target.value }))}>
             <option value="">{t("全部当前审批人", "Todos los aprobadores")}</option>
             {options.approvers.map((value) => <option key={value}>{value}</option>)}
@@ -582,6 +631,10 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
         </div>
         {showAdvanced && (
           <div className="mexico-filter-extra">
+            <select aria-label={t("原单公司", "Empresa de origen")} value={filters.company} onChange={(event) => setFilters((current) => ({ ...current, company: event.target.value }))}>
+              <option value="">{t("全部原单公司", "Todas las empresas de origen")}</option>
+              {options.companies.map((value) => <option key={value}>{value}</option>)}
+            </select>
             <select value={filters.applicant} onChange={(event) => setFilters((current) => ({ ...current, applicant: event.target.value }))}><option value="">{t("全部申请人", "Todos los solicitantes")}</option>{options.applicants.map((value) => <option key={value}>{value}</option>)}</select>
             <select value={filters.node} onChange={(event) => setFilters((current) => ({ ...current, node: event.target.value }))}><option value="">{t("全部流程节点", "Todas las etapas")}</option>{options.nodes.map((value) => <option key={value}>{value}</option>)}</select>
             <select value={filters.sourceType} onChange={(event) => setFilters((current) => ({ ...current, sourceType: event.target.value }))}><option value="">{t("全部来源", "Todos los orígenes")}</option>{options.source_types.map((value) => <option key={value} value={value}>{mexicoSourceLabel(value, language)}</option>)}</select>
@@ -593,12 +646,19 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
         )}
       </div>
 
+      {visibleList && view !== "review" && <MexicoAmountSummary totals={visibleList.amountTotals} unverified={visibleList.unverified} />}
       <div className="mexico-list-heading">
         <div><strong>{view === "pending" ? t("当前待审批", "Pendientes actuales") : view === "history" ? t("历史流程", "Historial") : t("地区待核对", "Región por revisar")}</strong><span>{total} {t("条", "registros")}</span></div>
         {settings && <small>{t("预警阈值", "Umbrales")}: {settings.yellow_days}/{settings.red_days} {t("天", "días")}</small>}
       </div>
 
-      {error && <div className="mexico-error" role="alert">{error}<button onClick={loadList}>{t("重试", "Reintentar")}</button></div>}
+      {canManage && view !== "review" && items.length > 0 && <div className="mx-batch-move">
+        <label><input type="checkbox" aria-label={t("选择本页全部审批", "Seleccionar todas las aprobaciones de esta página")} checked={checkedRows.length === items.length}
+          onChange={(event) => setCheckedIds(event.target.checked ? items.map((row) => row.id) : [])} />{t("全选本页", "Seleccionar página")}</label>
+        {checkedRows.length > 0 && <span>{t(`已选 ${checkedRows.length} 笔`, `${checkedRows.length} seleccionadas`)}</span>}
+        <button type="button" disabled={!checkedRows.length} onClick={() => setMoveRows(checkedRows)}>{t("移动所选审批", "Mover selección")}</button>
+      </div>}
+      {error && <div className="mexico-error" role="alert">{error}<button onClick={refreshAll}>{t("重试", "Reintentar")}</button></div>}
       <div className={`mexico-table-wrap ${loading ? "loading" : ""}`}>
         {loading && <div className="mexico-loading"><LoaderCircle className="spin" />{t("加载中", "Cargando")}</div>}
         {!loading && !error && !items.length && <div className="mexico-empty"><CheckCircle2 /><strong>{t("当前没有符合条件的审批", "No hay solicitudes que coincidan")}</strong><span>{t("可以调整筛选条件，或同步最新钉钉流程。", "Ajuste los filtros o sincronice DingTalk.")}</span></div>}
@@ -608,13 +668,13 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
               <thead><tr><th>{historyView ? t("流程状态", "Estado del flujo") : t("预警", "Alerta")}</th><th>{t("审批单", "Solicitud")}</th><th>{t("申请信息", "Solicitante y empresa")}</th><th>{t("摘要", "Concepto")}</th><th>{historyView ? t("操作", "Acciones") : t("当前待办", "Tarea actual")}</th>{!historyView && <th>{t("停留 / 操作", "Tiempo / Acciones")}</th>}</tr></thead>
               <tbody>{items.map((item) => (
                 <tr key={item.id} className={`mexico-row${historyView ? "" : ` warning-${item.warning_level}`}`} onDoubleClick={() => openDetail(item.id)}>
-                  <td>{historyView
+                  <td>{rowCheckbox(item)}{historyView
                     ? workflowStatusLabel(item, language)
                     : <span className={`mexico-warning-chip ${item.warning_level}`}>{warningLabel(item.warning_level, language)}</span>}</td>
                   <td><button className="link-button" onClick={() => openDetail(item.id)}>{item.approval_no}</button><small>{mexicoSourceLabel(item.source_type, language)} · {item.request_date || "—"}</small></td>
                   <td className="mexico-request-cell">
                     <strong title={item.applicant_name || "—"}>{item.applicant_name || "—"}</strong>
-                    <span className="mexico-company-clamp" title={mexicoCompanyLabel(item)}>{mexicoCompanyLabel(item)}</span>
+                    <span className="mexico-company-clamp" title={rowCompanyLabel(item)}>{rowCompanyLabel(item)}</span>
                     {item.applicant_department && <small title={item.applicant_department}>{item.applicant_department}</small>}
                   </td>
                   <td className="mexico-summary-cell"><span className="mexico-summary-clamp" title={item.summary || "—"}>{item.summary || "—"}</span><small>{formatOriginalMoney(item.amount, item.currency, language)}</small></td>
@@ -628,11 +688,11 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
             </table>
             <div className="mexico-card-list">{items.map((item) => (
               <article key={item.id} className={`mexico-tracking-card${historyView ? "" : ` warning-${item.warning_level}`}`} onClick={() => openDetail(item.id)}>
-                <header>{historyView
+                <header>{rowCheckbox(item)}{historyView
                   ? <strong>{workflowStatusLabel(item, language)}</strong>
                   : <><span className={`mexico-warning-chip ${item.warning_level}`}>{warningLabel(item.warning_level, language)}</span><strong>{item.age_days} {t("天", "días")}</strong></>}</header>
                 <h3>{item.summary || item.approval_no}</h3>
-                <p>{mexicoCompanyLabel(item)}</p>
+                <p>{rowCompanyLabel(item)}</p>
                 <dl>
                   <div><dt>{t("申请人", "Solicitante")}</dt><dd>{item.applicant_name || "—"}</dd></div>
                   {!historyView && <>
@@ -657,6 +717,8 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
           item={detail?.id === selectedId ? detail : null}
           loading={detailLoading}
           canAdmin={canAdmin}
+          preview={preview}
+          onMove={canManage && detail?.resolved_region === "mexico" ? () => setMoveRows([detail]) : undefined}
           language={language}
           onClose={() => selectDetail(null)}
           onCopy={() => detail && copyReminder(detail)}
@@ -669,8 +731,16 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
         />
       )}
 
+      {moveRows && canManage && <MexicoMoveDialog rows={moveRows} sheets={sheets} preview={preview} onClose={() => setMoveRows(null)}
+        onRefresh={async () => { await Promise.all([refreshAll(), reloadSelectedDetail()]); }}
+        onMoved={async (moved, name) => {
+          setMoveRows(null);
+          setCheckedIds([]);
+          setMessage(t(`已将 ${moved} 笔审批移至 ${name}`, `Se trasladaron ${moved} aprobaciones a ${name}.`));
+          await Promise.all([refreshAll(), reloadSelectedDetail()]);
+        }} />}
       {settingsOpen && settings && (
-        <MexicoSettingsDialog settings={settings} onClose={() => setSettingsOpen(false)} onSaved={(saved) => { setSettings(saved); setSettingsOpen(false); refreshAll(); setMessage(t("预警设置已保存", "Configuración guardada")); }} />
+        <MexicoSettingsDialog settings={settings} preview={preview} onClose={() => setSettingsOpen(false)} onSaved={(saved) => { setSettings(saved); setSettingsOpen(false); refreshAll(); setMessage(t("预警设置已保存", "Configuración guardada")); }} />
       )}
     </section>
   );
@@ -701,6 +771,8 @@ function MexicoDetailDrawer({
   item,
   loading,
   canAdmin,
+  preview,
+  onMove,
   language,
   onClose,
   onCopy,
@@ -711,6 +783,8 @@ function MexicoDetailDrawer({
   item: MexicoTrackingDetail | null;
   loading: boolean;
   canAdmin: boolean;
+  preview: boolean;
+  onMove?: () => void;
   language: "zh" | "es";
   onClose: () => void;
   onCopy: () => void;
@@ -736,7 +810,7 @@ function MexicoDetailDrawer({
           : t("附件尚未加载", "Archivos aún no cargados");
 
   async function startAttachments() {
-    if (!item) return;
+    if (preview || !item) return;
     setAttachmentStarting(true);
     try {
       const response = await api.syncMexicoTrackingAttachments(item.id);
@@ -779,7 +853,7 @@ function MexicoDetailDrawer({
   }, [attachmentRun?.id, attachmentRun?.status, onReload, setMessage, t]);
 
   async function resolveRegion(region: "china" | "mexico") {
-    if (!item) return;
+    if (preview || !item) return;
     setResolving(true);
     try {
       const response = await api.resolveMexicoTrackingRegion(item.id, region, item.version);
@@ -810,14 +884,18 @@ function MexicoDetailDrawer({
               <div><span>{t("金额", "Importe")}</span><strong>{formatOriginalMoney(item.amount, item.currency, language)}</strong></div>
             </section>
             {running && item.reminder && <section className="mexico-reminder-box"><div><strong>{t("双语催办提醒", "Recordatorio bilingüe")}</strong><span>{t("复制后可直接发给流程负责人", "Listo para enviar al responsable")}</span></div><button onClick={onCopy}><ClipboardCopy size={16} />{t("复制双语提醒", "Copiar recordatorio bilingüe")}</button></section>}
-            {canAdmin && item.region_review_status === "pending" && <section className="mexico-region-review"><AlertTriangle /><div><strong>{t("执行地区待核对", "Región por revisar")}</strong><p>{item.region_conflict_reason || t("来源信息存在冲突，请人工确认。", "La información de origen es inconsistente.")}</p></div><div><button disabled={resolving} onClick={() => resolveRegion("china")}>{t("归为中国", "Asignar a China")}</button><button className="primary" disabled={resolving} onClick={() => resolveRegion("mexico")}>{t("归为墨西哥", "Asignar a México")}</button></div></section>}
+            {canAdmin && item.region_review_status === "pending" && <section className="mexico-region-review"><AlertTriangle /><div><strong>{t("执行地区待核对", "Región por revisar")}</strong><p>{item.region_conflict_reason || t("来源信息存在冲突，请人工确认。", "La información de origen es inconsistente.")}</p></div><div><button disabled={preview || resolving} onClick={() => resolveRegion("china")}>{t("归为中国", "Asignar a China")}</button><button className="primary" disabled={preview || resolving} onClick={() => resolveRegion("mexico")}>{t("归为墨西哥", "Asignar a México")}</button></div></section>}
+            {item.resolved_region === "mexico" && <section className="mx-detail-sheet"><div><small>{t("所属公司 Sheet", "Hoja de empresa")}</small>
+              <strong>{mexicoSheetLabel(item.company_sheet_id, item.company_sheet_name, language)}</strong>
+              {item.company_sheet_manual && <small>{t("人工归组", "Asignación manual")}</small>}</div>
+              {onMove && <button type="button" onClick={onMove}>{t("移动审批", "Mover aprobación")}</button>}</section>}
             <section className="mexico-detail-meta">
               <h3>{t("申请信息", "Información de solicitud")}</h3>
-              <dl><div><dt>{t("子公司", "Empresa")}</dt><dd>{mexicoCompanyLabel(item)}</dd></div><div><dt>{t("申请人", "Solicitante")}</dt><dd>{item.applicant_name || "—"}</dd></div><div><dt>{t("部门", "Departamento")}</dt><dd>{item.applicant_department || "—"}</dd></div><div><dt>{t("来源", "Origen")}</dt><dd>{mexicoSourceLabel(item.source_type, language)}</dd></div><div><dt>{t("申请日期", "Fecha de solicitud")}</dt><dd>{item.request_date || "—"}</dd></div><div><dt>{t("最近同步", "Última sincronización")}</dt><dd>{compactDateTime(item.last_synced_at, language)}</dd></div></dl>
+              <dl><div><dt>{t("原单公司", "Empresa de origen")}</dt><dd>{item.company_name || "—"}</dd></div><div><dt>{t("原始 Sheet", "Hoja de origen")}</dt><dd>{item.source_sheet || "—"}</dd></div><div><dt>{t("申请人", "Solicitante")}</dt><dd>{item.applicant_name || "—"}</dd></div><div><dt>{t("部门", "Departamento")}</dt><dd>{item.applicant_department || "—"}</dd></div><div><dt>{t("来源", "Origen")}</dt><dd>{mexicoSourceLabel(item.source_type, language)}</dd></div><div><dt>{t("申请日期", "Fecha de solicitud")}</dt><dd>{item.request_date || "—"}</dd></div><div><dt>{t("最近同步", "Última sincronización")}</dt><dd>{compactDateTime(item.last_synced_at, language)}</dd></div></dl>
               <MexicoOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("在钉钉中查看流程", "Ver flujo en DingTalk")} className="mexico-workflow-link" />
             </section>
             <section className="mexico-timeline-section"><h3>{t("审批时间线", "Línea de aprobación")} <span>{item.events.length}</span></h3>{!item.events.length ? <div className="mexico-inline-empty">{t("尚未同步到流程节点", "Todavía no hay etapas sincronizadas")}</div> : <ol className="mexico-timeline">{item.events.map((event) => <li key={event.event_key || event.id} className={running && event.is_current ? "current" : ""}><i /><div className="mexico-timeline-card"><header><div><strong>{event.node_name || event.event_type || t("流程事件", "Evento")}</strong>{running && event.is_current && <span>{t("当前节点", "Actual")}</span>}</div><time>{compactDateTime(event.event_time, language)}</time></header><p className="mexico-event-operator"><UserRound size={14} />{event.operator_name || "—"}{event.result && ` · ${event.result}`}</p>{event.remark && <blockquote>{event.remark}</blockquote>}{((event.images?.length || 0) + (event.attachments?.length || 0)) > 0 && <small><Paperclip size={13} />{t("流程包含附件", "El evento contiene archivos")} {event.images?.length || 0} + {event.attachments?.length || 0}</small>}</div></li>)}</ol>}</section>
-            <section className="mexico-attachments-section"><header><h3>{t("流程附件", "Archivos del flujo")} <span>{item.attachments.length}</span></h3><div className="mexico-attachment-actions"><small>{attachmentStatusText}</small><button disabled={attachmentStarting} onClick={startAttachments}>{attachmentStarting ? <LoaderCircle className="spin" size={15} /> : <Paperclip size={15} />}{t("加载此单附件", "Cargar archivos de esta solicitud")}</button></div></header>{!item.attachments.length ? <div className="mexico-inline-empty">{t("暂无已同步附件", "No hay archivos sincronizados")}</div> : <div className="mexico-attachment-list">{item.attachments.map((attachment) => attachment.content_url ? <a key={attachment.id} href={attachment.content_url} target="_blank" rel="noreferrer"><FileText /><span><strong>{attachment.file_name}</strong><small>{attachment.mime_type || attachment.status}</small></span><ExternalLink /></a> : <div key={attachment.id} className="disabled"><FileText /><span><strong>{attachment.file_name}</strong><small>{attachment.last_error || attachment.status}</small></span></div>)}</div>}</section>
+            <section className="mexico-attachments-section"><header><h3>{t("流程附件", "Archivos del flujo")} <span>{item.attachments.length}</span></h3><div className="mexico-attachment-actions"><small>{attachmentStatusText}</small><button disabled={preview || attachmentStarting} onClick={startAttachments}>{attachmentStarting ? <LoaderCircle className="spin" size={15} /> : <Paperclip size={15} />}{t("加载此单附件", "Cargar archivos de esta solicitud")}</button></div></header>{!item.attachments.length ? <div className="mexico-inline-empty">{t("暂无已同步附件", "No hay archivos sincronizados")}</div> : <div className="mexico-attachment-list">{item.attachments.map((attachment) => attachment.content_url ? <a key={attachment.id} href={scopedApiUrl(attachment.content_url)} target="_blank" rel="noreferrer"><FileText /><span><strong>{attachment.file_name}</strong><small>{attachment.mime_type || attachment.status}</small></span><ExternalLink /></a> : <div key={attachment.id} className="disabled"><FileText /><span><strong>{attachment.file_name}</strong><small>{attachment.last_error || attachment.status}</small></span></div>)}</div>}</section>
             {item.linked_requests.length > 0 && <section className="mexico-linked-section"><h3>{t("关联请款", "Solicitudes relacionadas")} <span>{item.linked_requests.length}</span></h3>{item.linked_requests.map((request) => <div key={request.id}><span>{request.batch_name}</span><strong>{request.summary || request.dingding_id}</strong><small>{formatOriginalMoney(request.amount, request.currency, language)}</small></div>)}</section>}
           </div>
         )}
@@ -826,13 +904,14 @@ function MexicoDetailDrawer({
   );
 }
 
-function MexicoSettingsDialog({ settings, onClose, onSaved }: { settings: MexicoTrackingSettings; onClose: () => void; onSaved: (settings: MexicoTrackingSettings) => void }) {
+function MexicoSettingsDialog({ settings, preview, onClose, onSaved }: { settings: MexicoTrackingSettings; preview: boolean; onClose: () => void; onSaved: (settings: MexicoTrackingSettings) => void }) {
   const { t } = useLanguage();
   const [form, setForm] = useState(settings);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   async function save() {
+    if (preview) return;
     setSaving(true);
     setError("");
     try {
@@ -851,7 +930,7 @@ function MexicoSettingsDialog({ settings, onClose, onSaved }: { settings: Mexico
         <header><div><h2>{t("墨西哥审批预警设置", "Alertas de aprobación de México")}</h2><p>{t("根据当前节点停留天数分级提醒。", "Clasifica alertas según los días en la etapa actual.")}</p></div><button disabled={saving} onClick={onClose}><X /></button></header>
         <div className="mexico-settings-form"><label>{t("黄色提醒（天）", "Alerta amarilla (días)")}<input type="number" min={1} value={form.yellow_days} onChange={(event) => setForm((current) => ({ ...current, yellow_days: Number(event.target.value) }))} /></label><label>{t("红色提醒（天）", "Alerta roja (días)")}<input type="number" min={2} value={form.red_days} onChange={(event) => setForm((current) => ({ ...current, red_days: Number(event.target.value) }))} /></label><label>{t("自动同步缓存（秒）", "Caché automático (segundos)")}<input type="number" min={0} value={form.cache_stale_seconds} onChange={(event) => setForm((current) => ({ ...current, cache_stale_seconds: Number(event.target.value) }))} /></label></div>
         {error && <p className="mexico-error">{error}</p>}
-        <footer><button disabled={saving} onClick={onClose}>{t("取消", "Cancelar")}</button><button className="primary" disabled={saving || form.yellow_days >= form.red_days} onClick={save}>{saving ? t("保存中", "Guardando") : t("保存", "Guardar")}</button></footer>
+        <footer><button disabled={saving} onClick={onClose}>{t("取消", "Cancelar")}</button><button className="primary" disabled={saving || preview || form.yellow_days >= form.red_days} onClick={save}>{saving ? t("保存中", "Guardando") : t("保存", "Guardar")}</button></footer>
       </div>
     </div>
   );

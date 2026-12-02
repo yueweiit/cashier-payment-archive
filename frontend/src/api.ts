@@ -25,8 +25,13 @@ export type User = {
   sheet_permissions: string[];
   sheet_group_states?: Record<string, SheetGroupPermissionState>;
   unmapped_sheet_permissions?: string[];
+  china_access: boolean;
+  china_sheet_group_permissions?: Record<string, boolean>;
   mexico_access_scope: MexicoAccessScope;
   mexico_identity_name: string | null;
+  mexico_sheet_ids: number[] | null;
+  mexico_sheet_manage: boolean;
+  permission_preview?: boolean;
 };
 
 export type AdminUser = User & { dingtalk_user_id: string | null };
@@ -72,6 +77,9 @@ export type MexicoTrackingItem = {
   applicant_department?: string | null;
   company_name?: string | null;
   company_display_name?: string | null;
+  company_sheet_id: number;
+  company_sheet_name: string;
+  company_sheet_manual: boolean;
   source_sheet?: string | null;
   summary?: string | null;
   amount?: number | null;
@@ -206,6 +214,7 @@ export type MexicoTrackingListParams = {
   page_size?: number;
   keyword?: string;
   company?: string;
+  company_sheet_id?: number;
   source_type?: string;
   applicant?: string;
   approver?: string;
@@ -213,6 +222,15 @@ export type MexicoTrackingListParams = {
   warning?: MexicoWarningLevel | "";
   request_date_from?: string;
   request_date_to?: string;
+};
+
+export type MexicoCompanySheet = {
+  id: number;
+  name: string;
+  version: number;
+  pending: number;
+  history: number;
+  migration_count?: number;
 };
 
 export type Batch = {
@@ -862,11 +880,15 @@ export type UserPayload = {
   active: boolean;
   sheet_permissions: string[];
   sheet_group_changes?: Record<string, boolean>;
+  china_access: boolean;
   mexico_access_scope: MexicoAccessScope;
   mexico_identity_name: string | null;
+  mexico_sheet_ids: number[] | null;
+  mexico_sheet_manage: boolean;
 };
 export type UserUpdatePayload = Partial<Pick<AdminUser,
   "role" | "display_name" | "active" | "sheet_permissions" |
+  "china_access" | "mexico_sheet_ids" | "mexico_sheet_manage" |
   "mexico_access_scope" | "mexico_identity_name" | "dingtalk_user_id"
 >> & { password?: string; sheet_group_changes?: Record<string, boolean> };
 export type ChangePasswordPayload = {
@@ -910,8 +932,26 @@ export function isApiError(error: unknown, code?: string): error is ApiError {
   return error instanceof ApiError && (!code || error.code === code);
 }
 
+export function scopedApiUrl(url: string): string {
+  if (typeof window === "undefined" || !url.startsWith("/api/")) return url;
+  const previewId = new URLSearchParams(window.location.search).get("preview_user_id");
+  if (previewId === null) return url;
+  const scoped = new URL(url, window.location.origin);
+  scoped.searchParams.set("preview_user_id", previewId);
+  return scoped.pathname + scoped.search + scoped.hash;
+}
+
+function mexicoReadUrl(resource: string, sheetId?: number, view?: MexicoTrackingView): string {
+  const query = new URLSearchParams();
+  if (sheetId !== undefined) query.set("company_sheet_id", String(sheetId));
+  if (view === "history") query.set("view", "history");
+  return "/api/mexico-tracking/" + resource + (query.size ? "?" + query.toString() : "");
+}
+
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(url, {
+  const scoped = scopedApiUrl(url);
+  const response = await fetch(scoped, {
+    ...(scoped !== url ? { cache: "no-store" as const } : {}),
     ...options,
     credentials: "include",
     headers: options.body instanceof FormData ? options.headers : { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -930,7 +970,8 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
 }
 
 async function downloadBlob(url: string, fallbackFilename: string): Promise<{ blob: Blob; filename: string }> {
-  const response = await fetch(url, { credentials: "include" });
+  const scoped = scopedApiUrl(url);
+  const response = await fetch(scoped, { credentials: "include", ...(scoped !== url ? { cache: "no-store" } : {}) });
   if (!response.ok) {
     let data: Record<string, unknown> = {};
     try {
@@ -1170,7 +1211,10 @@ export const api = {
     Object.entries(params).forEach(([key, value]) => {
       if (value !== undefined && value !== null && value !== "") query.set(key, String(value));
     });
-    return request<{ items: MexicoTrackingItem[]; total: number; page: number; page_size: number; pages: number }>(
+    return request<{
+      items: MexicoTrackingItem[]; total: number; page: number; page_size: number; pages: number;
+      amount_totals: { currency: string; amount: number }[]; unverified_amount_count: number;
+    }>(
       `/api/mexico-tracking?${query}`,
     );
   },
@@ -1184,12 +1228,28 @@ export const api = {
     }>(`/api/mexico-tracking/${trackingId}/attachments/sync`, {
       method: "POST",
     }),
-  mexicoTrackingSummary: () =>
-    request<{ summary: MexicoTrackingSummary }>("/api/mexico-tracking/summary"),
-  mexicoTrackingApproverStats: () =>
-    request<{ items: MexicoApproverStat[] }>("/api/mexico-tracking/approver-stats"),
-  mexicoTrackingFilterOptions: () =>
-    request<{ options: MexicoTrackingFilterOptions }>("/api/mexico-tracking/filter-options"),
+  mexicoTrackingSummary: (sheetId?: number) =>
+    request<{ summary: MexicoTrackingSummary }>(mexicoReadUrl("summary", sheetId)),
+  mexicoTrackingApproverStats: (sheetId?: number) =>
+    request<{ items: MexicoApproverStat[] }>(mexicoReadUrl("approver-stats", sheetId)),
+  mexicoTrackingFilterOptions: (sheetId?: number, view?: MexicoTrackingView) =>
+    request<{ options: MexicoTrackingFilterOptions }>(mexicoReadUrl("filter-options", sheetId, view)),
+  mexicoCompanySheets: () =>
+    request<{ sheets: MexicoCompanySheet[] }>("/api/mexico-tracking/sheets"),
+  createMexicoCompanySheet: (name: string) =>
+    request<{ sheet: MexicoCompanySheet }>("/api/mexico-tracking/sheets", { method: "POST", body: JSON.stringify({ name }) }),
+  renameMexicoCompanySheet: (id: number, name: string, version: number) =>
+    request<{ sheet: MexicoCompanySheet }>(`/api/mexico-tracking/sheets/${id}`, {
+      method: "PATCH", body: JSON.stringify({ name, expected_version: version }),
+    }),
+  deleteMexicoCompanySheet: (id: number, version: number, targetId: number | null) =>
+    request<{ moved: number }>(`/api/mexico-tracking/sheets/${id}`, {
+      method: "DELETE", body: JSON.stringify({ expected_version: version, target_sheet_id: targetId }),
+    }),
+  moveMexicoCompanyApprovals: (rows: { id: number; version: number }[], targetId: number) =>
+    request<{ moved: number }>("/api/mexico-tracking/sheets/move", {
+      method: "POST", body: JSON.stringify({ rows, target_sheet_id: targetId }),
+    }),
   startMexicoTrackingSync: (onlyIfStaleSeconds = 300, triggerType: "manual" | "automatic" = "manual") =>
     request<{ status: string; reused: boolean; run: MexicoSyncRun }>(
       `/api/mexico-tracking/sync?only_if_stale_seconds=${onlyIfStaleSeconds}&trigger_type=${triggerType}`,
@@ -1230,7 +1290,9 @@ export const api = {
     request<{ dictionary: Dictionary }>("/api/admin/dictionaries", { method: "POST", body: JSON.stringify(payload) }),
   updateDictionary: (id: number, payload: Partial<Dictionary>) =>
     request<{ dictionary: Dictionary }>(`/api/admin/dictionaries/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
-  users: () => request<{ users: AdminUser[]; available_sheets: string[]; available_sheet_groups?: string[] }>("/api/admin/users"),
+  users: () => request<{
+    users: AdminUser[]; available_sheets: string[]; available_sheet_groups?: string[]; available_mexico_sheets: MexicoCompanySheet[];
+  }>("/api/admin/users"),
   createUser: (payload: UserPayload) =>
     request<{ user: User }>("/api/admin/users", { method: "POST", body: JSON.stringify(payload) }),
   updateUser: (id: number, payload: UserUpdatePayload) =>

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import test from "node:test";
+import ts from "typescript";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const navigationSource = readFileSync(new URL("../src/AppNavigation.tsx", import.meta.url), "utf8");
@@ -30,8 +34,20 @@ test("translated navigation exposes hidden destinations through an overflow menu
   assert.doesNotMatch(styleSource, /\.app-nav\s*\{[^}]*overflow-x:\s*auto/s);
 });
 
-test("Mexico navigation is only available to users with Mexico access", () => {
-  assert.match(navigationSource, /canMexico:\s*boolean/);
-  assert.match(navigationSource, /if \(canMexico\)[\s\S]*tab:\s*"mexico-tracking"/);
-  assert.match(appSource, /canMexico=\{user\.role === "admin" \|\| user\.mexico_access_scope !== "none"\}/);
+test("the navigation shows only destinations for the current workspace", () => {
+  const jsx = ts.transpileModule(navigationSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const exports = {};
+  const require = createRequire(import.meta.url);
+  new Function("require", "exports", jsx)((name) =>
+    name === "./i18n" ? { useLanguage: () => ({ t: (zh) => zh }) } : require(name), exports);
+  const menu = (workspace, canAdmin) => renderToStaticMarkup(createElement(exports.AppNavigation, {
+    workspace, tab: workspace === "china" ? "workspace" : "mexico-tracking", canAdmin, onSelect() {},
+  }));
+  assert.match(menu("china", false), /每日应付/);
+  assert.doesNotMatch(menu("china", false), /墨西哥审批/);
+  assert.match(menu("mexico", false), /墨西哥审批/);
+  assert.doesNotMatch(menu("mexico", false), /每日应付|成本中心|管理/);
+  assert.match(menu("mexico", true), /管理/);
 });

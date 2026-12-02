@@ -258,6 +258,62 @@ textarea {
   line-height: 1.25;
 }
 
+.app-brand:has(.app-workspace-switch) strong {
+  max-width: 170px;
+}
+
+.app-workspace-switch {
+  position: relative;
+  display: block;
+  width: min(186px, 53vw);
+  margin-left: 3px;
+  flex: 0 0 auto;
+}
+
+.app-workspace-switch svg {
+  position: absolute;
+  top: 50%;
+  left: 9px;
+  transform: translateY(-50%);
+  color: #dbe7ec;
+  pointer-events: none;
+}
+
+.app-workspace-switch select {
+  min-height: 36px;
+  padding: 6px 24px 6px 30px;
+  background: #2c4d59;
+  border-color: #647e89;
+  color: white;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app-workspace-switch option {
+  background: #fff;
+  color: #20343f;
+}
+
+.permission-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid #bddad5;
+  border-radius: 6px;
+  background: #e9f5f2;
+  color: #28554d;
+  font-size: 13px;
+}
+
+.permission-preview-bar a {
+  color: #155e56;
+  font-weight: 650;
+}
+
 .app-brand svg,
 .app-nav svg,
 .app-userbar svg {
@@ -3500,6 +3556,143 @@ textarea {
   padding-top: 2px;
 }
 
+.workspace-access-badges, .admin-access-summary {
+  min-width: 82px;
+}
+
+.workspace-access-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.workspace-access-badges span {
+  display: inline-flex;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.workspace-access-badges .china { color: #285478; background: #e9f1f8; }
+.workspace-access-badges .mexico { color: #176053; background: #e2f3ed; }
+.admin-access-summary span { display: block; line-height: 1.45; font-size: 12px; }
+
+.modal-backdrop:has(.workspace-access-modal) {
+  place-items: stretch end;
+  padding: 0;
+}
+
+.modal-panel.workspace-access-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 100vw);
+  max-height: 100dvh;
+  border-radius: 10px 0 0 10px;
+}
+
+.workspace-access-modal > form {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.workspace-access-modal .workspace-access-fields {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.workspace-access-modal .create-user-actions {
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid #dce5ea;
+}
+
+.workspace-access-fields {
+  display: grid;
+  gap: 12px;
+  color: #40525e;
+}
+
+.workspace-access-fields fieldset {
+  display: grid;
+  min-width: 0;
+  gap: 9px;
+  border: 0;
+  border-bottom: 1px solid #e1e9ec;
+  margin: 0;
+  padding: 0 0 12px;
+}
+
+.workspace-access-fields fieldset:last-child { border-bottom: 0; }
+.workspace-access-fields legend { margin: 0 0 8px; color: #253f4a; font-size: 14px; font-weight: 700; }
+.workspace-access-fields small { color: #566d78; font-size: 12px; font-weight: 400; line-height: 1.45; }
+
+.workspace-access-choices, .workspace-access-sheets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.workspace-access-choices > label {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  border: 1px solid #ccd9df;
+  border-radius: 6px;
+  padding: 9px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.workspace-access-choices > label.checked { background: #e9f6f3; border-color: #338d80; }
+.workspace-access-choices strong, .workspace-access-choices small { display: block; }
+.workspace-access-choices input, .workspace-access-sheets input { flex: 0 0 auto; width: 15px; height: 15px; accent-color: #20766e; }
+.workspace-access-fields .inline-check { justify-content: flex-start; }
+.workspace-access-fields .inline-check input { flex: 0 0 15px; width: 15px; margin: 0; }
+
+.workspace-access-areas {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid #dce5ea;
+  border-radius: 6px;
+  background: #f2f6f7;
+}
+
+.workspace-access-areas button {
+  flex: 1 1 50%;
+  min-height: 35px;
+  padding: 5px;
+  border-radius: 4px;
+  background: transparent;
+  color: #40525e;
+  font-size: 13px;
+}
+
+.workspace-access-areas button[aria-pressed="true"] { background: #fff; color: #175e56; font-weight: 650; box-shadow: 0 1px 3px #c4d3d7; }
+.workspace-access-sheets { padding: 9px; background: #f3f6f7; border-radius: 6px; overflow-wrap: anywhere; }
+.workspace-access-role { font-size: 14px; color: #40525e; margin: 0; }
+
+@media (max-width: 560px) {
+  .app-brand:has(.app-workspace-switch) strong {
+    display: none;
+  }
+
+  .workspace-access-modal .create-user-actions {
+    gap: 6px;
+  }
+
+  .workspace-access-sheets {
+    grid-template-columns: 1fr;
+  }
+}
+
 .inline-check {
   display: inline-flex;
   align-items: center;
@@ -3902,6 +4095,7 @@ textarea {
 
   .app-brand {
     min-width: 0;
+    max-width: 100%;
   }
 
   .app-nav {
@@ -3912,7 +4106,28 @@ textarea {
 
   .app-userbar {
     flex: 1 1 220px;
-    overflow-x: auto;
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .app-userbar .app-user {
+    min-width: 0;
+    max-width: min(155px, 36vw);
+  }
+
+  .app-userbar .app-user span,
+  .app-userbar .app-user small {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .app-userbar .icon-text {
+    min-width: 0;
+    padding-inline: 8px;
+    white-space: nowrap;
   }
 
   .global-feedback-viewport {
