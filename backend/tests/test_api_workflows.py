@@ -1810,6 +1810,17 @@ def test_manual_sheet_move_wins_over_unchanged_employee_mapping_data():
         request = next(item for item in refreshed if item["id"] == created["id"])
         assert request["source_sheet"] == "人工调整 Sheet"
 
+        rollover = admin_client.post(
+            f"/api/batches/{batch_id}/rollover",
+            json={"name": "保留人工归组的下一周"},
+        )
+        assert rollover.status_code == 200, rollover.text
+        next_batch_id = rollover.json()["batch"]["id"]
+        copied, = admin_client.get(f"/api/batches/{next_batch_id}/requests").json()["requests"]
+        assert copied["copied_from_request_id"] == request["id"]
+        assert copied["source_sheet"] == request["source_sheet"]
+        assert copied["workbench_sheet"] == request["workbench_sheet"]
+
 
 def test_unchanged_applicant_does_not_remap_sheet_during_unrelated_edit():
     workbook = Workbook()

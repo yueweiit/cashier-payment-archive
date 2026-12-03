@@ -9751,7 +9751,9 @@ def insert_request(
         preserve_trusted_source=preserve_expected_payment_account_source,
     )
     pinned = pinned_dingtalk_workbench_sheet(data.get("source_sheet"), data.get("raw_extra") or data.get("raw_extra_json"))
-    if user_role != ROLE_BUSINESS and not pinned and not (manual_entry and str(data.get("source_sheet") or "").strip()):
+    # Rollover inherits the saved Sheet just as manual creation honors an explicit Sheet.
+    preserve_sheet = (manual_entry or data.get("copied_from_request_id")) and str(data.get("source_sheet") or "").strip()
+    if user_role != ROLE_BUSINESS and not pinned and not preserve_sheet:
         data, _, _ = apply_employee_department_mapping(conn, data)
     summary_paid_amount = data.get("paid_amount")
     summary_payment_date = data.get("actual_payment_date")
