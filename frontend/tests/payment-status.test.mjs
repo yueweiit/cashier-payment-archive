@@ -118,6 +118,7 @@ test("a review refresh preserves typed drawer edits and updates concurrent ledge
   assert.equal(release.summary, "unsaved");
   assert.equal(release.pending_amount, 120);
   assert.equal(helpers.requestPaymentStatus(release), "未付款");
+  assert.equal(helpers.withReviewedPaymentFields({ ...draft, version: 1 }, { ...cleared, version: 1 }).pending_amount, 120);
   const fresh = { ...cleared, finance_review: "已付款", paid_amount: 100, pending_amount: 0, payment_count: 1 };
   const concurrent = helpers.withReviewedPaymentFields(draft, fresh, original);
   assert.equal(concurrent.summary, "unsaved");

@@ -2,14 +2,20 @@ import type { PaymentRequest } from "./api";
 
 type RequestPayment = Partial<PaymentRequest>;
 
-const reviewedPaymentFields = [
-  "dingtalk_review_pending", "dingtalk_reviewed_at", "dingtalk_payment_review_reason", "dingtalk_payment_review_key",
+const ledgerFields = [
   "finance_review", "payment_status", "payment_count", "paid_amount", "pending_amount", "actual_payment_date", "payer",
 ] as const;
 
 export function withReviewedPaymentFields<T extends RequestPayment>(draft: T, latest: RequestPayment, original?: RequestPayment): T {
-  const changes = reviewedPaymentFields.filter((field) => !original || latest[field] !== original[field]);
-  return { ...draft, ...Object.fromEntries(changes.map((field) => [field, latest[field]])) };
+  const changes = ledgerFields.filter((field) => original ? latest[field] !== original[field] : latest.version !== draft.version);
+  return {
+    ...draft,
+    ...Object.fromEntries(changes.map((field) => [field, latest[field]])),
+    dingtalk_review_pending: latest.dingtalk_review_pending,
+    dingtalk_reviewed_at: latest.dingtalk_reviewed_at,
+    dingtalk_payment_review_reason: latest.dingtalk_payment_review_reason,
+    dingtalk_payment_review_key: latest.dingtalk_payment_review_key,
+  };
 }
 
 export function requestPaymentStatus(request: RequestPayment): string {
