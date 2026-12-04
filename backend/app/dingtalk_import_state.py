@@ -9,6 +9,7 @@ from .db import now_iso, write_audit
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 TARGET_SETTING = "dingtalk_daily_import_batch_id"
+PAID_REVIEW_PREFIX = "钉钉流程已有全额付款证据，请财务核对补录。"
 
 
 def shanghai_today() -> date:

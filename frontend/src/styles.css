@@ -114,6 +114,26 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 .auto-import-issues button { justify-self: start; }
+.payment-review-instructions {
+  flex-basis: 100%;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.payment-review-reason {
+  color: #674d16;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.payment-detail-col .payment-review-reason {
+  display: -webkit-box;
+  margin-top: 4px;
+  font-size: 12px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+}
 .dingtalk-review-control {
   margin-bottom: 12px;
   padding: 10px 12px;
@@ -1273,6 +1293,18 @@ textarea {
 .summary-status.partial {
   color: #7a5900;
   background: #fff2cc;
+}
+
+.summary-status.review,
+.payment-detail-chip.review {
+  color: #704911;
+  background: #fff0d5;
+}
+
+.payment-detail-chip.review {
+  max-width: 100%;
+  line-height: 1.25;
+  white-space: normal;
 }
 
 .summary-status.unpaid {

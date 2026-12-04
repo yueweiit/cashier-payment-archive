@@ -63,6 +63,7 @@ from .daily_payables import (
     validate_daily_export_range,
 )
 from .daily_payables_export import MAX_CONCURRENT_EXPORTS, export_daily_payables_workbook
+from .workbench_payment_review import REVIEW_ACTION, PaymentReview, payment_predates_request, payment_reviews, prepare_payment_reviews
 from .dingtalk_import_state import (
     daily_import_summary, designate_daily_import_batch, record_import_review, resolve_import_issue, shanghai_today,
 )
@@ -1882,6 +1883,8 @@ def export_daily_payables(
 @app.get("/api/batches")
 def list_batches(user: Dict[str, Any] = Depends(current_china_user)) -> Dict[str, Any]:
     with connect() as conn:
+        conn.execute("BEGIN")
+        prepare_payment_reviews(conn)
         access_sql, access_params = sheet_access_filter(conn, user, "p.source_sheet")
         active_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')}"
         region_sql = workbench_scope(conn, "p")
@@ -1997,10 +2000,15 @@ def rollover_batch(
         skipped_duplicate_rows = 0
         erp_owned_ids = erp_owned_request_ids(conn, source_batch_id)
         skipped_erp_owned_rows = 0
+        held = payment_reviews(conn, source_batch_id, for_rollover=True, workflows=workflows_by_approval) if payload.copy_mode == "unfinished" else {}
+        skipped_payment_review_rows = 0
         seen_request_keys: set[tuple[str, str, str]] = set()
         for source_row in source_rows:
             if int(source_row["id"]) in erp_owned_ids:
                 skipped_erp_owned_rows += 1
+                continue
+            if source_row["id"] in held:
+                skipped_payment_review_rows += 1
                 continue
             source_data = row_to_dict(source_row)
             approval_no = str(source_data.get("dingding_id") or "").strip()
@@ -2058,6 +2066,7 @@ def rollover_batch(
             new_value={
                 "target_batch_id": target_batch_id,
                 "copied_count": copied_count,
+                "skipped_payment_review_rows": skipped_payment_review_rows,
                 "skipped_duplicate_rows": skipped_duplicate_rows,
                 "skipped_erp_owned_rows": skipped_erp_owned_rows,
                 "workflow_check_unavailable": workflow_check_unavailable,
@@ -2069,6 +2078,7 @@ def rollover_batch(
     return {
         "batch": row_to_dict(target),
         "copied_count": copied_count,
+        "skipped_payment_review_rows": skipped_payment_review_rows,
         "skipped_duplicate_rows": skipped_duplicate_rows,
         "skipped_erp_owned_rows": skipped_erp_owned_rows,
         "workflow_check_unavailable": workflow_check_unavailable,
@@ -2123,6 +2133,7 @@ def list_daily_import_issues(
 @app.post("/api/batches/{batch_id}/requests/{request_id}/dingtalk-review")
 def review_daily_import_request(
     batch_id: int, request_id: int, user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
+    payment_review_key: str = "",
 ) -> Dict[str, Any]:
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -2133,6 +2144,23 @@ def review_daily_import_request(
         review = conn.execute(
             "SELECT reviewed_at FROM dingtalk_import_reviews WHERE logical_request_id = ?", (logical_id,)
         ).fetchone()
+        held = payment_reviews(conn, batch_id).get(request_id)
+        if held or payment_review_key:
+            if not held:
+                receipt = conn.execute("""
+                    SELECT created_at FROM audit_logs WHERE action=? AND entity_id=?
+                    AND json_extract(new_value_json, '$.payment_review_key')=? ORDER BY id DESC LIMIT 1
+                """, (REVIEW_ACTION, logical_id, payment_review_key)).fetchone()
+                if receipt:
+                    return {"reviewed_at": receipt["created_at"]}
+            if not held or payment_review_key != held.key:
+                raise HTTPException(status_code=409, detail="请刷新付款证据，核对后再确认仍需付款")
+            reviewed_at = now_iso()
+            write_audit(conn, user["id"], REVIEW_ACTION, "request", logical_id, batch_id,
+                        new_value={"request_id": request_id, "payment_review_key": held.key, "reason": held.reason})
+            conn.execute("""UPDATE dingtalk_import_reviews SET reviewed_at=?, reviewed_by=?
+                            WHERE logical_request_id=? AND reviewed_at IS NULL""", (reviewed_at, user["id"], logical_id))
+            return {"reviewed_at": reviewed_at}
         if review is None:
             raise HTTPException(status_code=404, detail="该请款没有钉钉导入核对任务")
         if review["reviewed_at"]:
@@ -2155,6 +2183,8 @@ def review_daily_import_request(
 @app.get("/api/batches/{batch_id}")
 def get_batch(batch_id: int, user: Dict[str, Any] = Depends(current_china_user)) -> Dict[str, Any]:
     with connect() as conn:
+        conn.execute("BEGIN")
+        prepare_payment_reviews(conn, batch_id)
         access_sql, access_params = sheet_access_filter(conn, user, "p.source_sheet")
         active_join_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')}"
         region_join_sql = workbench_scope(conn, "p")
@@ -2263,6 +2293,7 @@ def update_batch_sheet_order(
             old_value={"sheet_order": old_order},
             new_value={"sheet_order": final_order},
         )
+        prepare_payment_reviews(conn, batch_id)
         public_batch = batch_public_for_user(conn, updated, user)
     return {"batch": public_batch}
 
@@ -2534,11 +2565,12 @@ def linked_dingtalk_workflow_instance(source: Dict[str, Any]) -> str:
     return str(source.get("process_instance_id") or source.get("workflow_process_instance_id") or "").strip()
 
 
-def workbench_pending_sql(prefix: str = "") -> str:
-    return f"CASE WHEN {dingtalk_payment_refused_sql(prefix + 'raw_extra_json')} THEN 0 ELSE COALESCE({prefix}pending_amount, 0) END"
+def workbench_pending_sql(prefix: str = "payment_requests.") -> str:
+    return (f"CASE WHEN {dingtalk_payment_refused_sql(prefix + 'raw_extra_json')} OR workbench_payment_review({prefix}id) "
+            f"THEN 0 ELSE COALESCE({prefix}pending_amount, 0) END")
 
 
-def workbench_request(row: sqlite3.Row | Dict[str, Any], *, for_export: bool = False) -> Dict[str, Any]:
+def workbench_request(row: sqlite3.Row | Dict[str, Any], *, for_export: bool = False, payment_review: Optional[PaymentReview] = None) -> Dict[str, Any]:
     request = row_to_dict(row)
     if "dingtalk_review_pending" in request:
         request["dingtalk_review_pending"] = bool(request["dingtalk_review_pending"])
@@ -2555,6 +2587,13 @@ def workbench_request(row: sqlite3.Row | Dict[str, Any], *, for_export: bool = F
         request["pending_amount"] = 0
         if for_export:
             request["finance_review"] = "拒绝付款"
+    elif payment_review:
+        request["dingtalk_payment_review_reason"] = payment_review.reason
+        request["dingtalk_payment_review_key"] = payment_review.key
+        request["dingtalk_review_pending"] = True
+        if for_export:
+            request["finance_review"] = "付款待核对"
+            request["pending_amount"] = 0
     return request
 
 
@@ -2638,11 +2677,15 @@ def payment_request_filter_parts(
     normalized_finance_review = finance_review or {"未支付": "未付款", "已支付": "已付款"}.get(payment_status, payment_status)
     if normalized_finance_review == "拒绝付款":
         conditions.append(refused)
+    elif normalized_finance_review == "付款待核对":
+        conditions.append(f"(workbench_payment_review(payment_requests.id) AND NOT {refused})")
     elif normalized_finance_review == "已完成":
         conditions.append(f"(finance_review = '已付款' OR {refused})")
     elif normalized_finance_review:
         conditions.append(f"(finance_review = ? AND NOT {refused})")
         params.append(normalized_finance_review)
+        if normalized_finance_review == "未付款":
+            conditions.append("NOT workbench_payment_review(payment_requests.id)")
     if general_manager_approval == "__empty_general_manager_approval__":
         conditions.append("(general_manager_approval IS NULL OR TRIM(general_manager_approval) = '')")
     elif general_manager_approval:
@@ -2702,7 +2745,9 @@ def list_requests(
         execution_region=execution_region,
     )
     with connect() as conn:
+        conn.execute("BEGIN")
         require_batch(conn, batch_id)
+        holds = prepare_payment_reviews(conn, batch_id)
         access_sql, access_params = sheet_access_filter(conn, user)
         conditions.append(access_sql)
         params.extend(access_params)
@@ -2737,7 +2782,7 @@ def list_requests(
             """,
             params,
         ).fetchone()
-    return {"requests": [workbench_request(row) for row in rows], "totals": row_to_dict(totals)}
+    return {"requests": [workbench_request(row, payment_review=holds.get(row["id"])) for row in rows], "totals": row_to_dict(totals)}
 
 
 @app.post("/api/batches/{batch_id}/requests")
@@ -6865,15 +6910,18 @@ def _sync_external_expense_metadata_blocking(
         batch = require_batch(conn, batch_id)
         if batch["status"] != "draft":
             raise HTTPException(status_code=400, detail="只能同步草稿批次的钉钉状态")
+        existing_payment_holds = payment_reviews(conn, batch_id)
         current_rows = conn.execute(
             """
-            SELECT r.*, EXISTS (
+            SELECT r.*, (EXISTS (
                 SELECT 1 FROM dingtalk_import_reviews review
                 WHERE review.logical_request_id = COALESCE(NULLIF(r.logical_request_id, 0), r.id)
-            ) AS requires_manual_payment
+            ) OR COALESCE(NULLIF(r.logical_request_id, 0),r.id) IN (
+                SELECT a.entity_id FROM audit_logs a WHERE a.action=?
+            )) AS requires_manual_payment
             FROM payment_requests r WHERE r.batch_id = ? ORDER BY r.id
             """,
-            (batch_id,),
+            (REVIEW_ACTION, batch_id),
         ).fetchall()
         current_sync_rows = {
             int(row["id"]): row
@@ -7126,6 +7174,8 @@ def _sync_external_expense_metadata_blocking(
                 ).fetchone()
                 paid_amount = round(float(paid_row["total"] or 0), 2)
                 pending_amount = max(0.0, round(request_amount - paid_amount, 2))
+                manual_payment = (bool(row["requires_manual_payment"]) or request_id in existing_payment_holds
+                                  or payment_predates_request(row, external_source, workflow))
                 for event in workflow.get("events") or []:
                     workflow_events += 1
                     event_key = str(event.get("event_key") or "")
@@ -7200,12 +7250,12 @@ def _sync_external_expense_metadata_blocking(
                             classification = "ignored"
                             classification_reason = "同一请款已有更早的付款候选"
                             skipped += 1
-                        elif row["requires_manual_payment"] or auto_payment_mode == "preview":
+                        elif manual_payment or auto_payment_mode == "preview":
                             candidate_request_ids.add(request_id)
                             payment_candidates += 1
                             classification = "preview_candidate"
                             classification_reason = (
-                                "请由财务核对后在付款记录中手动登记" if row["requires_manual_payment"]
+                                "请由财务核对后在付款记录中手动登记" if manual_payment
                                 else "预览模式：核对后切换 apply 可自动生成付款"
                             )
                         elif auto_payment_mode == "apply":
@@ -8865,7 +8915,9 @@ def export_batch(
     user: Dict[str, Any] = Depends(current_china_user),
 ) -> StreamingResponse:
     with connect() as conn:
+        conn.execute("BEGIN")
         batch = require_batch(conn, batch_id)
+        holds = prepare_payment_reviews(conn, batch_id)
         resolved_lifecycle = request_lifecycle_for_user(user, dingtalk_lifecycle)
         if filtered:
             conditions, params = payment_request_filter_parts(
@@ -8891,8 +8943,8 @@ def export_batch(
                 params.append(dingtalk_auto_import_day)
             if dingtalk_review_pending:
                 conditions.append(
-                    "EXISTS (SELECT 1 FROM dingtalk_import_reviews r "
-                    f"WHERE r.logical_request_id = {review_root} AND r.reviewed_at IS NULL)"
+                    "(workbench_payment_review(payment_requests.id) OR EXISTS (SELECT 1 FROM dingtalk_import_reviews r "
+                    f"WHERE r.logical_request_id = {review_root} AND r.reviewed_at IS NULL))"
                 )
         else:
             conditions, params = payment_request_filter_parts(
@@ -8903,7 +8955,7 @@ def export_batch(
         conditions.append(access_sql)
         params.extend(access_params)
         conditions.append(workbench_scope(conn))
-        records = [workbench_request(row, for_export=True) for row in conn.execute(
+        records = [workbench_request(row, for_export=True, payment_review=holds.get(row["id"])) for row in conn.execute(
             f"""
             SELECT *, {dingtalk_payment_refused_sql()} AS payment_refused FROM payment_requests
             WHERE {' AND '.join(conditions)}

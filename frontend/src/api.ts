@@ -318,6 +318,8 @@ export type PaymentRequest = {
   dingtalk_auto_import_day?: string | null;
   dingtalk_reviewed_at?: string | null;
   dingtalk_review_pending?: boolean;
+  dingtalk_payment_review_reason?: string | null;
+  dingtalk_payment_review_key?: string | null;
   erp_payment_owner?: "deeplinkerp" | null;
   dingding_id?: string;
   applicant?: string | null;
@@ -1031,7 +1033,7 @@ export const api = {
   deleteBatch: (id: number, expectedBatchVersion: number) =>
     request<{ status: string }>(`/api/batches/${id}?expected_batch_version=${expectedBatchVersion}`, { method: "DELETE" }),
   rolloverBatch: (sourceBatchId: number, payload: RolloverPayload) =>
-    request<{ batch: Batch; copied_count: number; copy_mode: RolloverCopyMode; operation_id: string; workflow_check_unavailable?: boolean }>(`/api/batches/${sourceBatchId}/rollover`, { method: "POST", body: JSON.stringify(payload) }),
+    request<{ batch: Batch; copied_count: number; copy_mode: RolloverCopyMode; operation_id: string; workflow_check_unavailable?: boolean; skipped_payment_review_rows?: number }>(`/api/batches/${sourceBatchId}/rollover`, { method: "POST", body: JSON.stringify(payload) }),
   batch: (id: number) => request<{ batch: Batch; stats: Array<Record<string, unknown>> }>(`/api/batches/${id}`),
   updateSheetOrder: (id: number, sheetOrder: string[], expectedBatchVersion: number, workbenchGroups = false) =>
     request<{ batch: Batch }>(`/api/batches/${id}/sheet-order`, {
@@ -1059,8 +1061,10 @@ export const api = {
     request<DingtalkAutoImportSummary>(`/api/batches/${batchId}/dingtalk-auto-import/target`, { method: "PUT" }),
   dingtalkImportIssues: (signal?: AbortSignal) =>
     request<{ issues: DingtalkAutoImportIssue[] }>("/api/dingtalk-auto-import/issues", { signal }),
-  reviewDingtalkRequest: (batchId: number, requestId: number) =>
-    request<{ reviewed_at: string }>(`/api/batches/${batchId}/requests/${requestId}/dingtalk-review`, { method: "POST" }),
+  reviewDingtalkRequest: (batchId: number, requestId: number, paymentReviewKey?: string) => {
+    const query = paymentReviewKey ? "?" + new URLSearchParams({ payment_review_key: paymentReviewKey }) : "";
+    return request<{ reviewed_at: string }>(`/api/batches/${batchId}/requests/${requestId}/dingtalk-review${query}`, { method: "POST" });
+  },
   requestGridPreference: () =>
     request<{ preference: RequestGridPreference }>("/api/me/preferences/request-grid"),
   updateRequestGridPreference: (payload: Pick<RequestGridPreference, "order" | "hidden">) =>
@@ -1099,8 +1103,8 @@ export const api = {
     }),
   deleteRequest: (batchId: number, requestId: number, expectedVersion: number, reason = "") =>
     request<{ status: string }>(`/api/batches/${batchId}/requests/${requestId}?reason=${encodeURIComponent(reason)}&expected_version=${expectedVersion}`, { method: "DELETE" }),
-  payments: (batchId: number, requestId: number) =>
-    request<{ payments: PaymentRecord[]; summary: PaymentSummary }>(`/api/batches/${batchId}/requests/${requestId}/payments`),
+  payments: (batchId: number, requestId: number, signal?: AbortSignal) =>
+    request<{ payments: PaymentRecord[]; summary: PaymentSummary }>(`/api/batches/${batchId}/requests/${requestId}/payments`, { signal }),
   createPayment: (batchId: number, requestId: number, payload: PaymentRecordPayload & { expected_request_version: number }) =>
     request<{ payment: PaymentRecord; request: PaymentRequest }>(`/api/batches/${batchId}/requests/${requestId}/payments`, {
       method: "POST",

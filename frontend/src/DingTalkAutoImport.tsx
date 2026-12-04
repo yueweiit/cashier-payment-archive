@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type Batch, type DingtalkAutoImportSummary, type DingtalkAutoImportIssue, type PaymentRequest } from "./api";
+import { api, isApiError, type Batch, type DingtalkAutoImportSummary, type DingtalkAutoImportIssue, type PaymentRequest } from "./api";
 import { useLanguage } from "./i18n";
 import { shanghaiIsoDate } from "./dailyPayablesExport";
 import { Modal } from "./Modal";
@@ -157,35 +157,60 @@ function ImportIssues({ onClose, onLookup, lookupEnabled }: {
   </Modal>;
 }
 
-export function DingtalkReviewControl({ batch, record, onReviewed }: {
+export function DingtalkPaymentReviewReason({ reason }: { reason: string }) {
+  const { t } = useLanguage();
+  const outsidePeriod = /^申请日期 (\d{4}-\d{2}-\d{2}) 不在原自动导入批次内，请核对是否仍需付款$/.exec(reason);
+  const text = outsidePeriod
+    ? t(reason, `La fecha de solicitud (${outsidePeriod[1]}) queda fuera del lote original de importación. Compruebe si el saldo sigue pendiente.`)
+    : t(reason);
+  return <span className="payment-review-reason" title={text}>{text}</span>;
+}
+
+export function DingtalkReviewControl({ batch, record, onReviewChanged }: {
   batch: Batch;
   record: Partial<PaymentRequest>;
-  onReviewed: (id: number, at: string) => void;
+  onReviewChanged?: (id: number, reviewedAt?: string) => Promise<void>;
 }) {
   const { t } = useLanguage();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   if (!record.id || (!record.dingtalk_review_pending && !record.dingtalk_reviewed_at && !record.dingtalk_auto_import_day)) return null;
   const id = record.id;
+  const holdReason = record.dingtalk_payment_review_reason;
   async function review() {
+    const key = holdReason ? record.dingtalk_payment_review_key || undefined : undefined;
+    if (!onReviewChanged || (holdReason && !key)) return;
     setSaving(true);
     setError("");
     try {
-      const { reviewed_at } = await api.reviewDingtalkRequest(batch.id, id);
-      onReviewed(id, reviewed_at);
+      const { reviewed_at } = await api.reviewDingtalkRequest(batch.id, id, key);
+      await onReviewChanged(id, reviewed_at);
     } catch (err) {
       setError((err as Error).message);
+      if (isApiError(err) && err.status === 409) {
+        try {
+          await onReviewChanged(id);
+        } catch (refreshError) {
+          setError((refreshError as Error).message);
+        }
+      }
     } finally {
       setSaving(false);
     }
   }
   return <div className="dingtalk-review-control">
     <span>{t("财务核对", "Revisión financiera")}</span>
-    <strong role="status">{record.dingtalk_reviewed_at
-      ? t(`已核对 · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`, `Revisada · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`)
+    <strong role="status">{holdReason ? t("付款待核对")
+      : record.dingtalk_reviewed_at ? t(`已核对 · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`, `Revisada · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`)
       : t("待核对", "Pendiente de revisión")}</strong>
-    {batch.status === "draft" && record.dingtalk_review_pending && <button type="button" className="ghost-button" disabled={saving} onClick={review}>
-      {saving ? t("保存中", "Guardando") : t("标为已核对", "Marcar como revisada")}
+    {holdReason && <div className="payment-review-instructions">
+      <DingtalkPaymentReviewReason reason={holdReason} />
+      <span>{t("请核对流水，已支付的金额请在付款明细登记。", "Revise el movimiento bancario y registre el importe pagado en el detalle de pagos.")}</span>
+    </div>}
+    {onReviewChanged && batch.status === "draft" && record.dingtalk_review_pending && <button type="button" className="ghost-button" disabled={saving || Boolean(holdReason && !record.dingtalk_payment_review_key)} onClick={review}>
+      {saving ? t("保存中", "Guardando") : holdReason
+        ? t("确认余额仍应付，恢复待付款", "Confirmar que se adeuda el saldo y reactivar el pago pendiente")
+        : t("标为已核对", "Marcar como revisada")}
     </button>}
     {error && <span role="alert" className="error-text">{error}</span>}
   </div>;

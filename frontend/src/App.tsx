@@ -77,14 +77,14 @@ import {
 } from "./api";
 import { Login } from "./Login";
 import { Modal } from "./Modal";
-import { DingtalkAutoImportPanel, DingtalkReviewControl, matchesDingtalkImportFilter, useDingtalkImportSummary, type DingtalkImportFilter } from "./DingTalkAutoImport";
+import { DingtalkAutoImportPanel, DingtalkPaymentReviewReason, DingtalkReviewControl, matchesDingtalkImportFilter, useDingtalkImportSummary, type DingtalkImportFilter } from "./DingTalkAutoImport";
 import { currentLanguage, LanguageProvider, useLanguage } from "./i18n";
 import { buildDirtyGridPayload, sameSheetOrder } from "./gridSave";
 import { canDirectlyEditGridField, isErpLockedRequestField, normalizeCellValue, parseClipboardTable } from "./gridClipboard";
 import { AppNavigation, type AppTab, type AppWorkspace } from "./AppNavigation";
 import { CostCenterPage } from "./CostCenterPage";
 import { defaultDailyPayablesExportRange, shanghaiIsoDate, validateDailyPayablesExportRange } from "./dailyPayablesExport";
-import { matchesPaymentStatusFilter, paymentStatusCounts, requestCanAddPayment, requestIsCompleted, requestIsPaymentRefused, requestOutstandingAmount, requestPaymentStatus } from "./paymentStatus";
+import { matchesPaymentStatusFilter, paymentStatusCounts, requestCanAddPayment, requestIsCompleted, requestIsPaymentRefused, requestOutstandingAmount, requestPaymentStatus, requestReadyToPayAmount, withReviewedPaymentFields } from "./paymentStatus";
 import { batchWorkbenchSheetOrder, canRenameWorkbenchSheet, moveToWorkbenchSheet, normalizeWorkbenchSheet, requestWorkbenchSheet, shouldResetWorkbenchSheets, withoutWorkbenchSheet, workbenchGridColumnOrder, workbenchGridColumnVisible, workbenchSheetTarget } from "./workbenchSheets";
 import { assignExternalExpenseGroup, externalExpenseImportPlan, externalExpenseRowKey, toggleExternalExpenseKeys } from "./externalExpenseGroups";
 import { requestEditorSheetChoices, selectRequestEditorSheet } from "./requestEditorSheets";
@@ -110,6 +110,7 @@ const emptyRequest: Partial<PaymentRequest> = {
 };
 
 const financeApprovalOptions = ["未付款", "部分付款", "已付款"];
+const financeStatusFilters = [...financeApprovalOptions, "付款待核对", "拒绝付款", "已完成"];
 const generalManagerApprovalOptions = ["同意付款", "延缓批付", "存在争议"];
 const generalManagerApprovalFilterOptions = [...generalManagerApprovalOptions, "无需审批"];
 const GENERAL_MANAGER_EMPTY_FILTER = "__empty_general_manager_approval__";
@@ -145,6 +146,8 @@ const calculatedRequestFields = new Set<keyof PaymentRequest>([
   "dingtalk_auto_import_day",
   "dingtalk_review_pending",
   "dingtalk_reviewed_at",
+  "dingtalk_payment_review_reason",
+  "dingtalk_payment_review_key",
   "business_unit",
   "paid_amount",
   "pending_amount",
@@ -209,7 +212,6 @@ type GridRow = Partial<PaymentRequest> & {
 };
 
 type GridHeaderLanguage = "zh" | "es";
-type MobileQuickFilter = "all" | "pending_approval" | "unpaid" | "partial" | "paid" | "refused" | "completed";
 type MobileViewOverride = "cards" | "table" | null;
 
 type GridColumn = {
@@ -2440,17 +2442,7 @@ function Workspace({
   );
   const batchCompletion = useMemo(() => paymentStatusCounts(gridRows.filter((row) => !row.__deleted)), [gridRows]);
   const showFilteredAmounts = hasActiveExportFilter;
-  const mobileQuickFilter: MobileQuickFilter = filters.general_manager_approval === GENERAL_MANAGER_EMPTY_FILTER
-    ? "pending_approval"
-    : filters.finance_review === "未付款"
-      ? "unpaid"
-      : filters.finance_review === "部分付款"
-        ? "partial"
-        : filters.finance_review === "已付款"
-          ? "paid"
-          : filters.finance_review === "拒绝付款"
-            ? "refused"
-            : filters.finance_review === "已完成" ? "completed" : "all";
+  const mobileQuickFilter = filters.general_manager_approval === GENERAL_MANAGER_EMPTY_FILTER ? GENERAL_MANAGER_EMPTY_FILTER : filters.finance_review;
   const firstVisibleSheet = sheetTabs.find((tab) => tab.key !== ALL_SHEET)?.key || "";
   const defaultWorkbenchSheet = activeSheet === ALL_SHEET
     ? (user.role === "business" ? firstVisibleSheet : "手工录入")
@@ -2627,6 +2619,15 @@ function Workspace({
     return latest;
   }
 
+  async function refreshReviewedRequest(id: number, reviewedAt?: string) {
+    if (!selectedBatch) return;
+    const { requests } = await api.requests(selectedBatch.id, { dingtalk_lifecycle: "all" });
+    const latest = requests.find((record) => record.id === id);
+    if (latest) setGridRows((rows) => rows.map((row) => row.id === id ? withReviewedPaymentFields(row, latest) : row));
+    await reloadBatches();
+    if (reviewedAt && latest && !latest.dingtalk_review_pending) setMessage(t("财务核对已保存", "Revisión financiera guardada"));
+  }
+
   function requestCurrencyConversion(request: Partial<PaymentRequest>, target: string) {
     if (!request.id || !["CNY", "USD", "MXN"].includes(target)) return;
     if (hasUnsavedChanges || editorDirty) {
@@ -2677,19 +2678,11 @@ function Workspace({
     activateRequestEditor(request, initialTab);
   }
 
-  function applyMobileQuickFilter(filter: MobileQuickFilter) {
+  function applyMobileQuickFilter(filter: string) {
     setFilters((current) => ({
       ...current,
-      finance_review: filter === "unpaid"
-        ? "未付款"
-        : filter === "partial"
-          ? "部分付款"
-          : filter === "paid"
-            ? "已付款"
-            : filter === "refused"
-              ? "拒绝付款"
-              : filter === "completed" ? "已完成" : "",
-      general_manager_approval: filter === "pending_approval" ? GENERAL_MANAGER_EMPTY_FILTER : "",
+      finance_review: filter === GENERAL_MANAGER_EMPTY_FILTER ? "" : filter,
+      general_manager_approval: filter === GENERAL_MANAGER_EMPTY_FILTER ? GENERAL_MANAGER_EMPTY_FILTER : "",
     }));
   }
 
@@ -3381,15 +3374,11 @@ function Workspace({
               </div>
             </div>
             <div className="mobile-quick-filters" aria-label="快捷筛选">
-              {([
-                ["all", gridHeaderLanguage === "es" ? "Todos" : "全部"],
-                ["pending_approval", gridHeaderLanguage === "es" ? "Pendientes de mi aprobación" : "待我审批"],
-                ["unpaid", gridHeaderLanguage === "es" ? "No pagado" : "未付款"],
-                ["partial", gridHeaderLanguage === "es" ? "Pago parcial" : "部分付款"],
-                ["paid", gridHeaderLanguage === "es" ? "Pagado" : "已付款"],
-                ["refused", gridHeaderLanguage === "es" ? "Pago rechazado" : "拒绝付款"],
-                ["completed", gridHeaderLanguage === "es" ? "Completadas" : "已完成"],
-              ] as Array<[MobileQuickFilter, string]>).map(([value, label]) => (
+              {[
+                ["", t("全部")],
+                [GENERAL_MANAGER_EMPTY_FILTER, t("待我审批")],
+                ...financeStatusFilters.map((status) => [status, status === "已完成" ? t(status, "Completadas") : t(status)]),
+              ].map(([value, label]) => (
                 <button
                   key={value}
                   className={mobileQuickFilter === value ? "active" : ""}
@@ -3426,9 +3415,7 @@ function Workspace({
             </div>
             <select value={filters.finance_review} onChange={(event) => setFilters({ ...filters, finance_review: event.target.value })} aria-label="财务审批">
               <option value="">全部财务审批</option>
-              {financeApprovalOptions.map((option) => <option key={option} value={option}>{option}</option>)}
-              <option value="拒绝付款">拒绝付款</option>
-              <option value="已完成">已完成</option>
+              {financeStatusFilters.map((option) => <option key={option} value={option}>{option}</option>)}
             </select>
             <select value={filters.general_manager_approval} onChange={(event) => setFilters({ ...filters, general_manager_approval: event.target.value })} aria-label="总经理审批">
               <option value="">全部总经理审批</option>
@@ -3523,6 +3510,7 @@ function Workspace({
             <button className={`summary-status paid${filters.finance_review === "已付款" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "已付款" ? "" : "已付款" })}>{language === "es" ? `Pagado ${financeReviewCounts.paid}` : `已付款 ${financeReviewCounts.paid} 单`}</button>
             <button className={`summary-status partial${filters.finance_review === "部分付款" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "部分付款" ? "" : "部分付款" })}>{language === "es" ? `Pago parcial ${financeReviewCounts.partial}` : `部分付款 ${financeReviewCounts.partial} 单`}</button>
             <button className={`summary-status unpaid${filters.finance_review === "未付款" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "未付款" ? "" : "未付款" })}>{language === "es" ? `No pagado ${financeReviewCounts.unpaid}` : `未付款 ${financeReviewCounts.unpaid} 单`}</button>
+            <button className={`summary-status review${filters.finance_review === "付款待核对" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "付款待核对" ? "" : "付款待核对" })}>{language === "es" ? `Pago pendiente de revisión ${financeReviewCounts.review}` : `付款待核对 ${financeReviewCounts.review} 单`}</button>
             <button className={`summary-status refused${filters.finance_review === "拒绝付款" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "拒绝付款" ? "" : "拒绝付款" })}>{language === "es" ? `Pago rechazado ${financeReviewCounts.refused}` : `拒绝付款 ${financeReviewCounts.refused} 单`}</button>
             <button className={`summary-status paid${filters.finance_review === "已完成" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "已完成" ? "" : "已完成" })}>{language === "es" ? `Completadas ${financeReviewCounts.completed}` : `已完成 ${financeReviewCounts.completed} 单`}</button>
           </div>
@@ -3703,8 +3691,7 @@ function Workspace({
           user={user}
           request={editing}
           reviewRecord={gridRows.find((row) => row.id === editing.id) || editing}
-          onReviewed={(id, at) => setGridRows((rows) => rows.map((row) => row.id === id
-            ? { ...row, dingtalk_reviewed_at: at, dingtalk_review_pending: false } : row))}
+          onReviewChanged={user.permission_preview || user.role === "business" ? undefined : refreshReviewedRequest}
           initialTab={editorInitialTab}
           confirmationOpen={Boolean(pendingEditorNavigation)}
           reason={reason}
@@ -3842,9 +3829,11 @@ function BatchCreationDialog({
         copy_mode: copyMode,
         expected_batch_version: sourceBatch.version,
       });
-      const message = copyMode === "all"
+      let message = copyMode === "all"
         ? t(`已生成本周草稿，复制 ${result.copied_count} 条记录`, `Borrador semanal creado con ${result.copied_count} registros`)
         : t(`已生成本周草稿，复制 ${result.copied_count} 条未完成记录`, `Borrador semanal creado con ${result.copied_count} registros pendientes`);
+      const heldCount = result.skipped_payment_review_rows ?? 0;
+      if (heldCount > 0) message += t(`。另有 ${heldCount} 条付款待核对，保留在原批次`, `. Se conservaron en el lote original ${heldCount} solicitudes con pagos pendientes de revisión`);
       const localStatusNote = t("。钉钉暂时无法连接，已按本地审批状态结转。", ". DingTalk no está disponible. Se usaron los estados de aprobación locales.");
       await onCreated(result.batch, result.workflow_check_unavailable ? message + localStatusNote : message);
     } catch (cause) {
@@ -4421,6 +4410,7 @@ function MobileRequestCardList({
   attachmentCounts: Record<number, number>;
   onOpen: (request: PaymentRequest, tab: RequestEditorTab) => void;
 }) {
+  const { t } = useLanguage();
   const isSpanish = headerLanguage === "es";
   const labels = isSpanish ? {
     empty: "No hay solicitudes que coincidan con los filtros.",
@@ -4479,6 +4469,7 @@ function MobileRequestCardList({
               <strong>{row.summary || labels.unsaved}</strong>
               {row.dingding_id && <small className="mono">{row.dingding_id}</small>}
             </div>
+            {row.dingtalk_payment_review_reason && <DingtalkPaymentReviewReason reason={row.dingtalk_payment_review_reason} />}
             <dl className="mobile-request-context">
               <div><dt>{labels.applicant}</dt><dd>{applicant}</dd></div>
               <div><dt>{labels.businessUnit}</dt><dd>{row.business_unit || "—"}</dd></div>
@@ -4488,7 +4479,7 @@ function MobileRequestCardList({
             <div className="mobile-request-amounts">
               <div><span>{labels.payable}</span><strong>{formatMoney(Number(row.amount || 0), row.currency)}</strong></div>
               <div><span>{labels.paid}</span><strong>{formatMoney(Number(row.paid_amount || 0), row.currency)}</strong></div>
-              <div className="pending"><span>{labels.pending}</span><strong>{formatMoney(requestOutstandingAmount(row), row.currency)}</strong></div>
+              <div className="pending"><span>{row.dingtalk_payment_review_reason ? t("账面未付余额") : labels.pending}</span><strong>{formatMoney(requestOutstandingAmount(row), row.currency)}</strong></div>
             </div>
             <dl className="mobile-request-meta">
               <div><dt>{labels.neededDate}</dt><dd>{row.needed_payment_date || "—"}</dd></div>
@@ -4557,6 +4548,7 @@ function EditablePaymentGrid({
   columns: GridColumn[];
   attachmentCounts: Record<number, number>;
 }) {
+  const { t } = useLanguage();
   const [activeCell, setActiveCell] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
   const topScrollbarRef = useRef<HTMLDivElement | null>(null);
@@ -4753,7 +4745,7 @@ function EditablePaymentGrid({
                 </td>
                 <td className="payment-detail-col fixed-grid-column">
                   <button
-                    className={`payment-detail-chip${requestIsPaymentRefused(row) ? " refused" : Number(row.payment_count || 0) > 0 ? " has-payments" : ""}`}
+                    className={`payment-detail-chip${requestIsPaymentRefused(row) ? " refused" : row.dingtalk_payment_review_reason ? " review" : Number(row.payment_count || 0) > 0 ? " has-payments" : ""}`}
                     type="button"
                     disabled={!row.id}
                     onClick={(event) => {
@@ -4761,10 +4753,11 @@ function EditablePaymentGrid({
                       if (row.id) onEdit(row as PaymentRequest, "payments");
                     }}
                   >
-                    {requestIsPaymentRefused(row) ? (headerLanguage === "es" ? "Pago rechazado" : "拒绝付款") : row.erp_payment_owner === "deeplinkerp" ? (headerLanguage === "es" ? "Pago en ERP" : "付款由ERP管理") : Number(row.payment_count || 0) > 0
+                    {requestIsPaymentRefused(row) ? (headerLanguage === "es" ? "Pago rechazado" : "拒绝付款") : row.dingtalk_payment_review_reason ? t("付款待核对") : row.erp_payment_owner === "deeplinkerp" ? (headerLanguage === "es" ? "Pago en ERP" : "付款由ERP管理") : Number(row.payment_count || 0) > 0
                       ? (headerLanguage === "es" ? `${Number(row.payment_count || 0)} pago(s)` : `付款 ${Number(row.payment_count || 0)} 笔`)
                       : (headerLanguage === "es" ? "No pagado" : "未付款")}
                   </button>
+                  {row.dingtalk_payment_review_reason && <DingtalkPaymentReviewReason reason={row.dingtalk_payment_review_reason} />}
                 </td>
 	                {columns.map((column, colIndex) => {
 	                  const dirty = dirtyCells.has(`${row.__localId}:${column.key}`);
@@ -4885,7 +4878,7 @@ function RequestEditor({
   user,
   request,
   reviewRecord,
-  onReviewed,
+  onReviewChanged,
   initialTab,
   confirmationOpen,
   reason,
@@ -4905,7 +4898,7 @@ function RequestEditor({
   user: User;
   request: Partial<PaymentRequest>;
   reviewRecord: Partial<PaymentRequest>;
-  onReviewed: (id: number, at: string) => void;
+  onReviewChanged?: (id: number, reviewedAt?: string) => Promise<void>;
   initialTab: RequestEditorTab;
   confirmationOpen: boolean;
   reason: string;
@@ -4965,14 +4958,15 @@ function RequestEditor({
     "workbench_sheet",
   ];
   const isDirty = requestFormDirty(request, form, fields);
+  const paymentView = withReviewedPaymentFields(form, reviewRecord, request);
   const erpOwned = form.erp_payment_owner === "deeplinkerp";
   const attachmentsEditable = canEditAttachments && !erpOwned;
   const canManagePayments = !user.permission_preview && !erpOwned && ["finance", "general_manager", "admin"].includes(user.role)
     && (batch.status === "draft" || isPrivilegedRole(user.role));
   const canCorrectArchived = !user.permission_preview && batch.status === "archived" && isPrivilegedRole(user.role);
   const payableAmount = Number(form.amount || 0);
-  const paidAmount = Number(form.paid_amount || 0);
-  const pendingAmount = requestOutstandingAmount({ ...form, pending_amount: form.pending_amount ?? Math.max(0, payableAmount - paidAmount) });
+  const paidAmount = Number(paymentView.paid_amount || 0);
+  const pendingAmount = requestOutstandingAmount({ ...paymentView, pending_amount: paymentView.pending_amount ?? Math.max(0, payableAmount - paidAmount) });
 
   useEffect(() => {
     setForm(request);
@@ -5086,8 +5080,8 @@ function RequestEditor({
     const label = fieldLabels[field] || field;
     const value = field === "source_sheet" ? requestWorkbenchSheet(form)
       : field === "applicant" ? requestApplicantName(form)
-      : field === "finance_review" ? requestPaymentStatus(form)
-        : field === "pending_amount" ? requestOutstandingAmount(form) : form[field];
+      : field === "finance_review" && !fieldEditable ? requestPaymentStatus(paymentView)
+        : field === "pending_amount" ? requestOutstandingAmount(paymentView) : fieldEditable ? form[field] : paymentView[field];
     if (!fieldEditable) {
       return (
         <div className={`${className} editor-readonly-field`} key={field}>
@@ -5220,7 +5214,7 @@ function RequestEditor({
   const editorTabs: Array<{ key: RequestEditorTab; label: string; disabled?: boolean }> = [
     { key: "request", label: "请款信息" },
     { key: "approval", label: "审批信息" },
-    { key: "payments", label: `付款明细 ${Number(form.payment_count || 0)}`, disabled: !form.id },
+    { key: "payments", label: `付款明细 ${Number(paymentView.payment_count || 0)}`, disabled: !form.id },
     { key: "workflow", label: `钉钉流程 ${workflow?.summary.total ?? 0}`, disabled: !form.id },
     { key: "attachments", label: `附件 ${attachments.length}`, disabled: !form.id },
   ];
@@ -5232,7 +5226,7 @@ function RequestEditor({
           <div className="request-editor-title">
             <div>
               <h2>{form.id ? "编辑请款" : "新增请款"}</h2>
-              <StatusPill value={requestPaymentStatus(form)} />
+              <StatusPill value={requestPaymentStatus(paymentView)} />
               {form.raw_extra?.external_source && (
                 <ExternalApprovalBadge source={form.raw_extra.external_source} snapshot />
               )}
@@ -5245,7 +5239,7 @@ function RequestEditor({
         <div className="request-editor-overview">
           <div><span>应付金额</span><strong>{formatMoney(payableAmount, form.currency)}</strong></div>
           <div><span>累计已付</span><strong>{formatMoney(paidAmount, form.currency)}</strong></div>
-          <div><span>待付款</span><strong>{formatMoney(pendingAmount, form.currency)}</strong></div>
+          <div><span>{paymentView.dingtalk_payment_review_reason ? "账面未付余额" : "待付款"}</span><strong>{formatMoney(pendingAmount, form.currency)}</strong></div>
         </div>
         <nav className="request-editor-tabs" aria-label="请款编辑区域">
           {editorTabs.map((tab) => (
@@ -5264,7 +5258,7 @@ function RequestEditor({
         </nav>
       </header>
       <div className="request-editor-content">
-        {user.role !== "business" && <DingtalkReviewControl batch={batch} record={reviewRecord} onReviewed={onReviewed} />}
+        {(user.role !== "business" || reviewRecord.dingtalk_payment_review_reason) && <DingtalkReviewControl batch={batch} record={reviewRecord} onReviewChanged={onReviewChanged} />}
         {erpOwned && <div className="editor-info-banner">付款由ERP管理，请在ERP维护付款及凭证。此处可查看历史和审批信息。</div>}
         {activeTab === "request" && (
           <div className="editor-tab-panel">
@@ -5331,7 +5325,7 @@ function RequestEditor({
           <div className="editor-tab-panel">
             <PaymentDetailsPanel
               batch={batch}
-              request={form as PaymentRequest}
+              request={paymentView as PaymentRequest}
               reason={reason}
               canManage={canManagePayments}
               onRequestChanged={async (updatedRequest) => {
@@ -5615,8 +5609,9 @@ function PaymentDetailsPanel({
   const [error, setError] = useState("");
   const paymentFormRef = useRef<HTMLDivElement | null>(null);
 
-  async function loadPayments() {
-    const result = await api.payments(batch.id, request.id);
+  async function loadPayments(signal?: AbortSignal) {
+    const result = await api.payments(batch.id, request.id, signal);
+    if (signal?.aborted) return;
     setPayments(result.payments);
     setSummary(result.summary);
   }
@@ -5625,8 +5620,15 @@ function PaymentDetailsPanel({
     setPaymentForm({ ...emptyPaymentForm, payment_account: request.payment_account || "" });
     setEditingPaymentId(null);
     setPaymentFormOpen(false);
-    loadPayments().catch((err) => setError(writeErrorMessage(err)));
   }, [batch.id, request.id]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadPayments(controller.signal).catch((err) => {
+      if (!controller.signal.aborted) setError(writeErrorMessage(err));
+    });
+    return () => controller.abort();
+  }, [batch.id, request.id, request.payment_count, request.paid_amount]);
 
   useEffect(() => {
     if (!paymentFormOpen) return;
@@ -5783,7 +5785,7 @@ function PaymentDetailsPanel({
       <div className="section-title-row">
         <div>
           <div className="section-title">付款明细</div>
-          <small>汇总金额和付款状态由明细自动计算</small>
+          <small>{request.dingtalk_payment_review_reason ? "以下为账面金额，核对前暂不计入待付款。" : "汇总金额和付款状态由明细自动计算"}</small>
         </div>
         <div className="payment-section-actions">
           <StatusPill value={requestPaymentStatus({ ...request, finance_review: summary.finance_review })} />
@@ -5797,7 +5799,7 @@ function PaymentDetailsPanel({
       <div className="payment-summary-grid">
         <div><span>应付金额</span><strong>{formatMoney(summary.amount || 0, request.currency)}</strong></div>
         <div><span>累计已付</span><strong>{formatMoney(summary.paid_amount || 0, request.currency)}</strong></div>
-        <div><span>待付款</span><strong>{formatMoney(requestOutstandingAmount({ ...request, pending_amount: summary.pending_amount }), request.currency)}</strong></div>
+        <div><span>{request.dingtalk_payment_review_reason ? "账面未付余额" : "待付款"}</span><strong>{formatMoney(requestOutstandingAmount({ ...request, pending_amount: summary.pending_amount }), request.currency)}</strong></div>
       </div>
       <div className="payment-detail-progress">
         <div><span>付款进度</span><strong>{paymentProgress.toFixed(1)}%</strong></div>
@@ -6881,7 +6883,7 @@ function selectOptionsForField(field: keyof PaymentRequest, currentValue: string
   const options = field === "currency" ? [...baseOptions] : ["", ...baseOptions];
   const value = currentValue.trim();
   if (strictSelectFields.has(field)) {
-    if (field === "finance_review" && value === "拒绝付款") options.push(value);
+    if (field === "finance_review" && ["拒绝付款", "付款待核对"].includes(value)) options.push(value);
     if (field === "general_manager_approval" && value === "无需审批") options.push(value);
     return options;
   }
@@ -6945,7 +6947,7 @@ function rowMatchesFilters(
     const externalSource = row.raw_extra?.external_source;
     const externalStatus = String(externalSource?.approval_status || "").trim().toUpperCase();
     const externalResult = String(externalSource?.approval_result || "").trim().toLowerCase();
-    const fullyPaid = String(row.finance_review || "") === "已付款" || (Number(row.amount || 0) > 0 && pendingAmount <= 0);
+    const fullyPaid = String(row.finance_review || "") === "已付款" || (Number(row.amount || 0) > 0 && requestOutstandingAmount(row) <= 0);
     if (fullyPaid || requestIsCompleted(row) || externalStatus === "TERMINATED" || ["refuse", "rejected"].includes(externalResult)) return false;
   }
   if (
@@ -7084,7 +7086,7 @@ function roundMoney(value: number) {
 function cellDisplayValue(row: GridRow, column: GridColumn) {
   if (column.key === "applicant") return requestApplicantName(row);
   if (column.key === "finance_review") return requestPaymentStatus(row);
-  if (column.key === "pending_amount") return String(requestOutstandingAmount(row));
+  if (column.key === "pending_amount") return String(requestReadyToPayAmount(row));
   const value = row[column.key];
   if (value === undefined || value === null) return "";
   return String(value);
@@ -7277,7 +7279,7 @@ function requestFxRate(request: Partial<PaymentRequest>) {
 }
 
 function requestAmountCny(request: Partial<PaymentRequest>, field: "amount" | "paid_amount" | "pending_amount") {
-  if (field === "pending_amount") return roundMoney(requestOutstandingAmount(request) * requestFxRate(request));
+  if (field === "pending_amount") return roundMoney(requestReadyToPayAmount(request) * requestFxRate(request));
   if (field === "amount" && request.base_amount_cny !== undefined && request.base_amount_cny !== null) {
     return Number(request.base_amount_cny) || 0;
   }
@@ -7291,7 +7293,7 @@ function currencySubtotals(rows: Array<Partial<PaymentRequest>>) {
     const current = totals.get(currency) || { currency, amount: 0, paid_amount: 0, pending_amount: 0 };
     current.amount = roundMoney(current.amount + (Number(row.amount) || 0));
     current.paid_amount = roundMoney(current.paid_amount + (Number(row.paid_amount) || 0));
-    current.pending_amount = roundMoney(current.pending_amount + requestOutstandingAmount(row));
+    current.pending_amount = roundMoney(current.pending_amount + requestReadyToPayAmount(row));
     totals.set(currency, current);
   });
   return ["CNY", "USD", "MXN"].map((code) => totals.get(code)).filter(Boolean) as Array<{ currency: string; amount: number; paid_amount: number; pending_amount: number }>;
