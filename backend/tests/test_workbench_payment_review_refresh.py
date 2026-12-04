@@ -3,41 +3,62 @@ from backend.tests.test_scheduled_dingtalk_import import workflow
 from backend.tests.test_workbench_payment_review import add_event, client, make_request
 
 
-def test_first_sync_and_refresh_of_a_preexisting_payment_leave_posting_to_finance(client, monkeypatch):
+def test_preexisting_comment_posts_once_and_keeps_the_source_event(client, monkeypatch):
     batch = client.post("/api/batches", json={"name": "先付款后补入工作台"}).json()["batch"]["id"]
     number = "prior-payment"
     request_id = make_request(client, batch, number)
-    # The archived approval contains a Dec 4 transfer. This local request first existed on Dec 5.
     with db.connect() as conn:
         conn.execute("UPDATE payment_requests SET created_at='2026-12-05T09:00:00' WHERE id=?", (request_id,))
+        conn.execute("INSERT INTO dingtalk_import_reviews(logical_request_id,run_day,imported_at) VALUES (?,?,?)",
+                     (request_id, "2026-12-05", "2026-12-05T09:00:00"))
     upstream = workflow(number, payment_comment="已支付100元", process_instance_id=number)
     monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
-    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda numbers: [upstream])
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda numbers, **kwargs: [upstream])
     monkeypatch.setattr(main, "fetch_external_expense_metadata", lambda numbers: [{
         "approval_no": number, "process_instance_id": number, "source_type": "operation",
         "source_id": "101", "approval_status": "COMPLETED", "approval_result": "agree",
     }])
     monkeypatch.setattr(main, "fetch_external_expense_attachments", lambda numbers: [])
     base = f"/api/batches/{batch}"
-    requests_url = base + "/requests"
-    for attempt in range(2):
-        sync = client.post(base + "/external-expenses/sync-metadata")
-        assert sync.is_success, sync.text
-        assert sync.json()["auto_payments"] == 0
-        held, = client.get(requests_url, params={"finance_review": "付款待核对"}).json()["requests"]
-        assert held["id"] == request_id and held["payment_count"] == 0
-    token = held["dingtalk_payment_review_key"]
-    confirm = client.post(f"{requests_url}/{request_id}/dingtalk-review", params={"payment_review_key": token})
-    assert confirm.is_success, confirm.text
-    assert client.post(base + "/external-expenses/sync-metadata").json()["auto_payments"] == 0
-    outstanding, = client.get(requests_url, params={"finance_review": "未付款"}).json()["requests"]
-    assert outstanding["id"] == request_id and outstanding["payment_count"] == 0
+    for count in (1, 0):
+        response = client.post(base + "/external-expenses/sync-metadata")
+        assert response.is_success, response.text
+        assert response.json()["auto_payments"] == count
+        paid, = client.get(base + "/requests", params={"finance_review": "已付款"}).json()["requests"]
+        assert paid["id"] == request_id and paid["paid_amount"] == 100 and paid["pending_amount"] == 0
+        assert not paid["dingtalk_review_pending"]
+    with db.connect() as conn:
+        record, = conn.execute("SELECT * FROM payment_records WHERE request_id=?", (request_id,))
+        event, = conn.execute("SELECT * FROM dingtalk_workflow_events WHERE payment_record_id=?", (record["id"],))
+        assert (record["amount"], record["payment_date"], record["source_type"]) == (100, "2026-12-04", "dingtalk_workflow")
+        assert event["comment"] == "已支付100元" and event["classification"] == "applied"
 
-    registered = client.post(f"{requests_url}/{request_id}/payments", json={"amount": 100, "payment_date": "2026-12-04"})
-    assert registered.is_success, registered.text
-    assert client.post(base + "/external-expenses/sync-metadata").json()["auto_payments"] == 0
-    paid, = client.get(requests_url, params={"finance_review": "已付款"}).json()["requests"]
-    assert paid["id"] == request_id and paid["payment_count"] == 1
+
+def test_only_current_unique_evidence_can_create_a_payment(client, monkeypatch):
+    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
+    batch = client.post("/api/batches", json={"name": "核实付款"}).json()["batch"]["id"]
+    other = client.post("/api/batches", json={"name": "独立历史"}).json()["batch"]["id"]
+    numbers = ["obsolete", "empty", "ambiguous", "another-root", "partly-paid", "confirmed", "released"]
+    ids = {no: make_request(client, batch, no) for no in numbers}
+    make_request(client, other, "another-root")
+    with db.connect() as conn:
+        for no, rid in ids.items():
+            add_event(conn, rid, no)
+    assert client.post(f"/api/batches/{batch}/requests/{ids['partly-paid']}/payments",
+        json={"amount": 30, "payment_date": "2026-12-03"}).is_success
+    fresh = {n: [workflow(n, payment_comment="已支付100元", process_instance_id=n)] for n in numbers}
+    del fresh["obsolete"]
+    fresh["empty"][0]["events"] = []
+    fresh["ambiguous"] *= 2
+    with db.connect() as conn:
+        proof = main.payment_reviews(conn, batch, workflows=fresh)[ids["released"]]
+        from backend.app.db import write_audit
+        write_audit(conn, None, main.REVIEW_ACTION, "request", ids["released"], batch,
+                    new_value={"payment_review_key": proof.key})
+        assert set(main.reconcile_confirmed_workflow_payments(conn, batch, fresh)) == {ids["confirmed"]}
+        assert not main.reconcile_confirmed_workflow_payments(conn, batch, fresh)
+        assert conn.execute("SELECT COUNT(*) FROM payment_records WHERE source_type='dingtalk_workflow'").fetchone()[0] == 1
+        assert conn.execute("SELECT pending_amount FROM payment_requests WHERE id=?", (ids["partly-paid"],)).fetchone()[0] == 70
 
 
 def test_repeated_all_rollovers_keep_ancestor_payment_evidence_out_of_unfinished_batches(client):
@@ -58,3 +79,115 @@ def test_repeated_all_rollovers_keep_ancestor_payment_evidence_out_of_unfinished
         assert (next_batch.json()["copied_count"], next_batch.json()["skipped_payment_review_rows"]) == (0, 1)
         target = next_batch.json()["batch"]["id"]
         assert client.get(f"/api/batches/{target}/requests").json()["requests"] == []
+
+
+def test_parent_cutoff_excludes_only_old_automatic_additions_from_the_working_batch(client, monkeypatch):
+    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
+    parent = client.post("/api/batches", json={"name": "上一期", "start_date": "2026-11-25", "end_date": "2026-12-02"}).json()["batch"]["id"]
+    carried = make_request(client, parent, "carried", "2026-11-25")
+    result = client.post(f"/api/batches/{parent}/rollover", json={"name": "本期", "start_date": "2026-11-28", "end_date": "2026-12-05"})
+    batch = result.json()["batch"]["id"]
+    manual = make_request(client, batch, "manual", "2026-12-01")
+    earlier = make_request(client, batch, "older-auto", "2026-12-02")
+    fresh = make_request(client, batch, "new-auto", "2026-12-03")
+    with db.connect() as conn:
+        for rid in (earlier, fresh):
+            conn.execute("INSERT INTO dingtalk_import_reviews(logical_request_id,run_day,imported_at) VALUES (?,?,?)",
+                         (rid, "2026-12-04", "2026-12-04T08:15"))
+    with db.connect() as conn:
+        flow = {"older-auto": [workflow("older-auto", payment_comment="已支付100元", process_instance_id="older-auto")]}
+        assert "older-auto" not in main.dingtalk_payable_numbers(conn, batch)
+        assert not main.reconcile_confirmed_workflow_payments(conn, batch, flow)
+    base = f"/api/batches/{batch}"
+    rows = client.get(base + "/requests").json()["requests"]
+    assert {r["dingding_id"] for r in rows} == {"carried", "manual", "new-auto"}
+    assert client.get(base).json()["batch"]["request_count"] == 3
+    assert client.get(base).json()["batch"]["total_pending_amount"] == 300
+    assert client.get(base + "/requests", params={"dingtalk_lifecycle": "all"}).json()["totals"]["count"] == 4
+    rolled = client.post(base + "/rollover", json={"name": "下期", "copy_mode": "unfinished"})
+    assert rolled.is_success, rolled.text
+    next_rows = client.get(f"/api/batches/{rolled.json()['batch']['id']}/requests").json()["requests"]
+    assert {r["copied_from_request_id"] for r in next_rows} == {manual, fresh, next(r["id"] for r in rows if r["copied_from_request_id"] == carried)}
+
+
+def test_explicit_remaining_payment_is_blocked_by_later_reversal(client, monkeypatch):
+    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
+    batch = client.post("/api/batches", json={"name": "尾款冲正"}).json()["batch"]["id"]
+    no = "final-transfer"
+    rid = make_request(client, batch, no)
+    base = f"/api/batches/{batch}"
+    assert client.post(f"{base}/requests/{rid}/payments", json={"amount": 30, "payment_date": "2026-12-01"}).is_success
+    flow = workflow(no, payment_comment="已支付70元", process_instance_id=no)
+    flow["events"].append({**flow["events"][-1], "event_key": "returned", "event_time": "2026-12-04T12:00:00+08:00",
+                           "comment": "上一笔70元转账已经全额退回，待重新付款"})
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda numbers, **kwargs: [flow])
+    monkeypatch.setattr(main, "fetch_external_expense_metadata", lambda numbers: [{
+        "approval_no": no, "process_instance_id": no, "source_type": "operation",
+        "source_id": "911", "approval_status": "COMPLETED", "approval_result": "agree"}])
+    monkeypatch.setattr(main, "fetch_external_expense_attachments", lambda numbers: [])
+    result=client.post(base+"/external-expenses/sync-metadata")
+    assert result.is_success, result.text
+    assert result.json()["auto_payments"]==0
+    assert client.get(f"{base}/requests/{rid}/payments").json()["summary"]["pending_amount"]==70
+
+
+def test_old_auto_import_with_a_manual_installment_stays_payable(client):
+    parent = client.post("/api/batches", json={"name":"上期","start_date":"2026-11-25","end_date":"2026-12-02"}).json()["batch"]["id"]
+    batch = client.post(f"/api/batches/{parent}/rollover", json={"name":"本期","start_date":"2026-11-28","end_date":"2026-12-05"}).json()["batch"]["id"]
+    rid = make_request(client,batch,"actual-deposit","2026-12-01")
+    with db.connect() as c:
+        c.execute("INSERT INTO dingtalk_import_reviews(logical_request_id,run_day,imported_at) VALUES(?,?,?)",(rid,"2026-12-04","2026-12-04T08:15"))
+    base=f"/api/batches/{batch}"
+    assert client.post(f"{base}/requests/{rid}/payments",json={"amount":30,"payment_date":"2026-12-03"}).is_success
+    row, = client.get(base+"/requests").json()["requests"]
+    assert (row["paid_amount"],row["pending_amount"])==(30,70)
+    next_batch=client.post(base+"/rollover",json={"name":"下期","copy_mode":"unfinished"}).json()["batch"]["id"]
+    assert client.get(f"/api/batches/{next_batch}/requests").json()["requests"][0]["pending_amount"]==70
+
+
+def test_backdated_settlement_closes_todays_balance_and_respects_finance_deletion(client, monkeypatch):
+    from datetime import date, timedelta
+    today=date.today()
+    yesterday=(today-timedelta(days=1)).isoformat()
+    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE","apply")
+    batch=client.post("/api/batches",json={"name":"历史付款登记"}).json()["batch"]["id"]
+    no="historical-payment"
+    rid=make_request(client,batch,no)
+    with db.connect() as c:
+        c.execute("UPDATE payment_requests SET needed_payment_date=? WHERE id=?",(yesterday,rid))
+        main.record_request_state(c,rid,event_type="request.update",event_key="date-of-request")
+    base=f"/api/batches/{batch}/requests/{rid}"
+    def balance():
+        r=client.get("/api/daily-payables/summary",params={"date":today.isoformat()})
+        assert r.is_success,r.text
+        return r.json()["totals_cny"]
+    assert balance()["end_pending"]==100
+    fresh=workflow(no,payment_comment="已支付100元",process_instance_id=no)
+    event=fresh["events"][-1]
+    event["event_time"]=yesterday+"T11:01:00+08:00"
+    with db.connect() as c:
+        assert main.reconcile_confirmed_workflow_payments(c,batch,{no:[fresh]})
+    totals=balance()
+    assert totals["end_pending"]==totals["overdue_pending"]==totals["paid_today"]==0
+    payment,=client.get(base+"/payments").json()["payments"]
+    assert client.delete(base+f"/payments/{payment['id']}",params={"reason":"财务撤销这次登记"}).is_success
+    event.update(event_key="changed-node-key",stage_name="重命名节点")
+    with db.connect() as c:
+        assert not main.reconcile_confirmed_workflow_payments(c,batch,{no:[fresh]})
+
+
+def test_workflow_uses_verified_local_time_for_payments_without_changing_event_identity():
+    from backend.app.external_expenses import parse_dingtalk_workflow_instance
+    from backend.app.dingtalk_payment_review import confirmed_workflow_payment
+    instance={"approval_no":"source-clock","process_instance_id":"clock","status":"RUNNING",
+              "create_time":"2026-10-30T01:45:00+00:00","raw_create_time":"2026-10-30T09:45Z",
+              "operation_records":[{"type":"ADD_REMARK","date":"2026-10-30T17:36Z","remark":"已支付1000美金"}]}
+    original=parse_dingtalk_workflow_instance(instance,{})["events"][0]
+    def evidence(tasks):
+        flow=parse_dingtalk_workflow_instance({**instance,"payment_clock_tasks":tasks},{})
+        event,=flow["events"]
+        assert event["event_key"]==original["event_key"]
+        return confirmed_workflow_payment([event],approval_no="source-clock",amount=1000,currency="USD")
+    task={"start_time":"2026-10-30T02:00:00Z","raw_payload":{"createTime":"2026-10-30T10:00Z"}}
+    assert evidence([task]).payment_date=="2026-10-30"
+    assert evidence([]).payment_date is None

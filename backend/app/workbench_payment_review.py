@@ -1,16 +1,17 @@
-"""Project DingTalk reconciliation into the workbench without posting a payment."""
+"""Match payment evidence to the correct DingTalk approval and local request."""
+
+from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 import hashlib
 import json
 import sqlite3
-from zoneinfo import ZoneInfo
 
 from .db import erp_ownership_predicate
-from .dingtalk_import_state import PAID_REVIEW_PREFIX
-from .dingtalk_payment_review import payment_review_event_signature, workflow_payment_evidence
+from .dingtalk_import_state import PAID_REVIEW_PREFIX, import_period, payment_event_recorded
+from .dingtalk_payment_review import ConfirmedWorkflowPayment, confirmed_workflow_payment, payment_review_event_signature
 from .external_expenses import ALLOWED_APPROVAL_STATUSES, PROCESS_SOURCE_CODES, SOURCE_TABLES, approval_result_is_disallowed
 
 
@@ -21,6 +22,7 @@ REVIEW_ACTION = "dingtalk.payment_review_outstanding"
 class PaymentReview:
     reason: str
     key: str
+    confirmation: ConfirmedWorkflowPayment | None = None
 
 
 def _json(value, default):
@@ -59,20 +61,22 @@ def _cached_events(conn, ids):
     return events
 
 
-def _events_for_request(source, no, cached, live):
+def matching_payment_events(source, no, cached, live):
     identities = {v for v in (source.get("process_instance_id"), source.get("workflow_process_instance_id")) if v}
     if len(identities) != 1:
         return []
     instance = identities.pop()
     if source.get("lookup_status") == "conflict" or (source.get("approval_no") or no) != no:
         return []
-    if str(source.get("approval_status") or "").upper() == "TERMINATED" or approval_result_is_disallowed(source.get("approval_result")):
+    if (source.get("workflow_payment_refused") or str(source.get("approval_status") or "").upper() == "TERMINATED"
+            or approval_result_is_disallowed(source.get("approval_result"))):
         return []
     if live:
         if len(live) != 1:
             return []
         workflow = live[0]
-        if (workflow.get("process_instance_id") != instance or workflow.get("deleted_at") or workflow.get("ambiguous_instance_identity")
+        if (workflow.get("approval_no") != no or workflow.get("process_instance_id") != instance
+                or workflow.get("deleted_at") or workflow.get("ambiguous_instance_identity")
                 or str(workflow.get("status") or "").upper() not in ALLOWED_APPROVAL_STATUSES
                 or approval_result_is_disallowed(workflow.get("result"))
                 or any(source.get(k) and workflow.get(k) and source[k] != workflow[k]
@@ -84,25 +88,6 @@ def _events_for_request(source, no, cached, live):
         if events:
             return events
     return [event for event in cached if event["process_instance_id"] == instance]
-
-
-def payment_predates_request(row, source, workflow):
-    """A first sync can discover a payment made before this ledger row existed."""
-    events = _events_for_request(source, str(row["dingding_id"] or "").strip(), [], [workflow])
-    if not events or row["paid_amount"]:
-        return False
-    def timestamp(value):
-        try:
-            at = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-            return at if at.tzinfo else at.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
-        except ValueError:
-            return None
-    created = timestamp(row["created_at"])
-    if not created:
-        return False
-    earlier = [e for e in events if (at := timestamp(e.get("event_time"))) and at < created]
-    args = dict(approval_no=row["dingding_id"], amount=row["amount"], currency=row["currency"])
-    return bool(earlier and workflow_payment_evidence(earlier, **args) and workflow_payment_evidence(events, **args))
 
 
 def _outside_import_period(row, source):
@@ -161,12 +146,18 @@ def payment_reviews(conn: sqlite3.Connection, batch_id=None, *, for_rollover=Fal
         source = _json(row["source"], {})
         events = []
         reason = None
+        confirmation = None
         if counts[row["batch_id"], no] == 1:
-            events = _events_for_request(source, no, cached.get(row["id"], []),
-                                         (workflows or {}).get(no))
+            fresh = (workflows or {}).get(no)
+            events = matching_payment_events(source, no, cached.get(row["id"], []), fresh)
             if events:
-                reason = workflow_payment_evidence(events, approval_no=no, amount=row["amount"], currency=row["currency"],
-                                                   paid_amount=row["paid_amount"] or 0)
+                payment = confirmed_workflow_payment(events, approval_no=no, amount=row["amount"], currency=row["currency"])
+                if payment:
+                    reason = payment.reason
+                    if (fresh and events is fresh[0].get("events") and source.get("lookup_status") != "unmatched"
+                            and payment.payment_date and payment.event.get("event_key")
+                            and sum(e.get("event_key") == payment.event["event_key"] for e in events) == 1):
+                        confirmation = payment
             elif not cached.get(row["id"]) and not (workflows or {}).get(no) and source.get("lookup_status") != "conflict":
                 kind = source.get("source_type") or next((k for k, table in SOURCE_TABLES.items()
                     if source.get("table") == table and (k not in PROCESS_SOURCE_CODES or source.get("process_code") == PROCESS_SOURCE_CODES[k])), None)
@@ -177,7 +168,7 @@ def payment_reviews(conn: sqlite3.Connection, batch_id=None, *, for_rollover=Fal
         if reason:
             key = _review_key(row, reason, events)
             if key not in acknowledged:
-                holds[row["id"]] = PaymentReview(reason, key)
+                holds[row["id"]] = PaymentReview(reason, key, confirmation)
     if holds:
         # Preserve ERP ownership even for a legacy row whose local root was replaced.
         ids = list(holds)
@@ -189,7 +180,75 @@ def payment_reviews(conn: sqlite3.Connection, batch_id=None, *, for_rollover=Fal
     return holds
 
 
+def prior_period_auto_imports(conn, batch_id=None):
+    """Old scheduled additions remain in history; keep explicit finance decisions and weekly copies."""
+    rows = conn.execute(f"""
+        SELECT p.id, json_extract(p.raw_extra_json,'$.external_source.application_date') AS applied,
+               b.start_date,b.end_date,previous.end_date AS previous_end,r.run_day
+        FROM dingtalk_import_reviews r
+        JOIN payment_requests p ON p.id=r.logical_request_id AND p.copied_from_request_id IS NULL
+        JOIN request_batches b ON b.id=p.batch_id
+        JOIN request_batches previous ON b.parent_batch_id=previous.id AND previous.start_date<=b.start_date AND previous.start_date<=previous.end_date
+        WHERE r.run_day IS NOT NULL AND r.reviewed_by IS NULL AND json_valid(p.raw_extra_json)
+          AND NOT EXISTS (SELECT 1 FROM payment_records pay WHERE pay.request_id=p.id
+                          AND (pay.source_type!='dingtalk_workflow' OR pay.updated_by IS NOT NULL))
+          {"AND p.batch_id=?" if batch_id is not None else ""}
+    """, () if batch_id is None else (batch_id,))
+    ids = set()
+    for row in rows:
+        try:
+            applied = date.fromisoformat(row["applied"])
+            start, _ = import_period(row["start_date"], row["end_date"], row["previous_end"], date.fromisoformat(row["run_day"]))
+        except (ValueError, TypeError):
+            continue
+        if applied < start:
+            ids.add(row["id"])
+    return ids
+
+
 def prepare_payment_reviews(conn, batch_id=None):
     holds = payment_reviews(conn, batch_id)
     conn.create_function("workbench_payment_review", 1, holds.__contains__, deterministic=True)
+    conn.create_function("prior_period_auto_import", 1, prior_period_auto_imports(conn, batch_id).__contains__, deterministic=True)
     return holds
+
+
+def dingtalk_payable_numbers(conn, batch_id, *, include_prior_imports=False):
+    excluded = set() if include_prior_imports else prior_period_auto_imports(conn, batch_id)
+    return {r[1] for r in conn.execute("""
+        SELECT p.id, TRIM(p.dingding_id) FROM payment_requests p
+        JOIN request_batches b ON b.id=p.batch_id
+        WHERE p.batch_id=? AND b.status='draft' AND NULLIF(TRIM(p.dingding_id),'') IS NOT NULL
+          AND p.amount>0 AND COALESCE(p.paid_amount,0)=0 AND p.finance_review!='已付款'
+    """, (batch_id,)) if r[0] not in excluded}
+
+
+def confirmed_payment_candidates(conn, batch_id, workflows, *, include_prior_imports=False):
+    if not workflows:
+        return {}
+    reviews = payment_reviews(conn, batch_id, workflows=workflows)
+    excluded = set() if include_prior_imports else prior_period_auto_imports(conn, batch_id)
+    candidates = {}
+    for request_id, review in reviews.items():
+        if not review.confirmation or request_id in excluded:
+            continue
+        # A copied row belongs to its original request. Another logical request
+        # with the same approval or an earlier settlement makes allocation ambiguous.
+        row = conn.execute("""
+            SELECT p.id, TRIM(p.dingding_id) AS approval_no, p.amount, p.currency,
+                   COALESCE(NULLIF(p.logical_request_id,0),p.id) AS root
+            FROM payment_requests p WHERE p.id=? AND NOT EXISTS (
+                SELECT 1 FROM payment_requests other
+                WHERE TRIM(other.dingding_id)=TRIM(p.dingding_id)
+                  AND (COALESCE(NULLIF(other.logical_request_id,0),other.id)!=COALESCE(NULLIF(p.logical_request_id,0),p.id)
+                       OR EXISTS (SELECT 1 FROM payment_records pay WHERE pay.request_id=other.id))
+            )
+        """, (request_id,)).fetchone()
+        if row is None:
+            continue
+        event_key = review.confirmation.event["event_key"]
+        live = workflows[row["approval_no"]][0]
+        if not payment_event_recorded(conn, row["approval_no"], event_key, process_instance_id=live["process_instance_id"],
+                                      corp_id=live.get("corp_id")):
+            candidates[request_id] = (row, review.confirmation)
+    return candidates

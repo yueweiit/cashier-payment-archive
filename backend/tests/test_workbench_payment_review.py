@@ -12,7 +12,7 @@ from backend.app import db, main
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "review.db")
     monkeypatch.setenv("PAYMENT_AUTH_MODE", "local")
-    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda nos: [])
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda nos, **kwargs: [])
     with TestClient(main.app) as app:
         assert app.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).is_success
         yield app
@@ -96,7 +96,7 @@ def test_full_payment_registration_clears_hold_and_fresh_evidence_excludes_only_
     workflow = {"approval_no": "current", "process_instance_id": "current", "status": "COMPLETED", "result": "agree",
         "events": [{"event_key": "upstream", "event_type": "EXECUTE_TASK_NORMAL","result":"AGREE", "stage_name": "CN 出纳Cajero",
                     "trusted_finance": True, "comment": "已支付100元", "images": ["receipt"]}]}
-    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda nos: [workflow])
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda nos, **kwargs: [workflow])
     base = f"/api/batches/{batch}"
     for mode, expected in [("unfinished", 0), ("all", 1)]:
         result = client.post(base + "/rollover", json={"name": mode, "copy_mode": mode})
@@ -122,7 +122,7 @@ def test_only_matching_unsplit_workflows_are_used(client, monkeypatch):
     assert not client.get(url, params={"finance_review": "付款待核对"}).json()["requests"]
     flow = {"approval_no": "single", "process_instance_id": "single", "status": "COMPLETED",
             "ambiguous_instance_identity": True, "events": [{"trusted_finance": True, "comment": "已支付100元"}]}
-    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda nos: [flow])
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda nos, **kwargs: [flow])
     result = client.post(f"/api/batches/{batch}/rollover", json={"copy_mode": "unfinished", "name": "冲突不作付清依据"})
     assert result.is_success
     assert single in {r["copied_from_request_id"] for r in client.get(f"/api/batches/{result.json()['batch']['id']}/requests").json()["requests"]}

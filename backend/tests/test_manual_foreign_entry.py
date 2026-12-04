@@ -44,6 +44,11 @@ def client(monkeypatch):
 def batch(client):
     return client.post('/api/batches',json={'name':uuid.uuid4().hex,'start_date':'2026-09-09','end_date':'2026-09-15'}).json()['batch']['id']
 
+def installment_snapshot(conn):
+    # Check all installments after both their last due date and the test entries' booking date.
+    as_of = max(date(2026, 10, 17), date.fromisoformat(main.now_iso()[:10]))
+    return daily_snapshot(conn, as_of, allowed_sheets={SHEET}, include_details=True)
+
 def test_manual_foreign_single_and_bulk_stay_visible(client):
     bid = batch(client)
     url = f'/api/batches/{bid}/requests'
@@ -100,7 +105,7 @@ def test_three_foreign_rows_import_and_repeat_merge_preserve_installments(client
     assert {row['currency'] for row in rows} == {'USD'}
     ids = {row['id'] for row in rows}
     with connect() as conn:
-        states = daily_snapshot(conn,date(2026,10,17),allowed_sheets={SHEET},include_details=True)
+        states = installment_snapshot(conn)
     assert len([x for x in states['items'] if x['source_request_id'] in ids]) == 3
     preview = client.post('/api/import/weekly-excel/merge-preview',files=files,data=data)
     assert preview.status_code == 200, preview.text
@@ -131,7 +136,7 @@ def test_installment_identity_survives_edits_and_rollover(client):
     assert {r['payable_item_key'] for r in target}==keys
     assert len(target)==2
     with connect() as conn:
-        result=daily_snapshot(conn,date(2026,10,17),allowed_sheets={SHEET},include_details=True)
+        result=installment_snapshot(conn)
     assert len([r for r in result['items'] if r['dingding_id']==approval])==2
 
 
@@ -184,7 +189,7 @@ def test_manual_installments_can_receive_approval_number_after_creation(client):
         updated=client.patch(f"/api/batches/{bid}/requests/{row['id']}",json={'dingding_id':approval,'expected_version':row['version']})
         assert updated.status_code==200,updated.text
     with connect() as conn:
-        result=daily_snapshot(conn,date(2026,10,17),allowed_sheets={SHEET},include_details=True)
+        result=installment_snapshot(conn)
     matches=[r for r in result['items'] if r['source_request_id'] in ids]
     assert len(matches)==2
     assert sum(r['pending_amount'] for r in matches)==7200

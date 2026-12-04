@@ -889,7 +889,7 @@ def test_dingtalk_task_commits_status_before_slow_attachment_inventory(monkeypat
     monkeypatch.setattr(
         main_module,
         "fetch_dingtalk_workflows",
-        lambda approval_nos: [{
+        lambda approval_nos, **kwargs: [{
             "approval_no": approval_no,
             "process_instance_id": "PROC-STATUS-FIRST",
             "status": "COMPLETED",
@@ -1099,7 +1099,7 @@ def test_dingtalk_sync_allows_edits_during_external_fetch_and_rejects_stale_comm
         }]
 
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", delayed_metadata)
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos: [])
+    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos, **kwargs: [])
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda approval_nos: [])
 
     with TestClient(app) as setup_client:
@@ -1139,6 +1139,7 @@ def test_dingtalk_sync_allows_edits_during_external_fetch_and_rejects_stale_comm
 
 
 def test_external_import_fetch_does_not_lock_batch_and_stale_plan_is_rejected(monkeypatch):
+    mock_approved_import_workflows(monkeypatch)
     fetch_started = Event()
     release_fetch = Event()
 
@@ -1404,6 +1405,7 @@ def test_admin_workbench_group_permissions_keep_legacy_access_until_explicit_cha
 
 
 def test_dingtalk_preview_and_import_use_same_workbench_sheet(monkeypatch):
+    mock_approved_import_workflows(monkeypatch)
     approval_no = "DINGTALK-COMPANY-SHEET-GROUP"
     source = external_expense_test_row(
         approval_no, "398150", source_type="operation", execution_region="中国China",
@@ -1433,6 +1435,7 @@ def test_dingtalk_preview_and_import_use_same_workbench_sheet(monkeypatch):
 
 
 def test_dingtalk_import_only_registers_fixed_workbench_groups(monkeypatch):
+    mock_approved_import_workflows(monkeypatch)
     clear = external_expense_test_row("IMPORT-FIXED-CLEAR", "398151", execution_region="中国China", source_sheet="未归属部门")
     unknown = external_expense_test_row("IMPORT-FIXED-UNKNOWN", "398152", execution_region="中国China", source_sheet="新部门名称")
     rows = (clear, unknown)
@@ -2213,6 +2216,15 @@ def test_filtered_export_matches_workspace_filters_and_keeps_all_sheet():
         assert "财务中心" not in sheet_workbook.sheetnames
 
 
+def mock_approved_import_workflows(monkeypatch, source_type="operation"):
+    def fetch(numbers, **kwargs):
+        return [{"approval_no": no, "process_instance_id": f"test-import-{no}",
+                 "process_code": external_expenses_module.PROCESS_SOURCE_CODES.get(source_type, f"test-{source_type}"),
+                 "status": "COMPLETED", "result": "agree", "events": []} for no in numbers]
+
+    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", fetch)
+
+
 def external_expense_test_row(
     approval_no: str,
     source_id: str,
@@ -2346,6 +2358,7 @@ def test_expected_payment_account_manual_create_patch_clear_and_bulk_source_spoo
 
 
 def test_expected_payment_account_external_import_preserves_trusted_source(monkeypatch):
+    mock_approved_import_workflows(monkeypatch)
     explicit = external_expense_test_row(
         "EXPECTED-IMPORT-EXPLICIT",
         "9301",
@@ -4299,6 +4312,7 @@ def test_external_expense_zero_amount_is_not_importable():
 
 @pytest.mark.parametrize("source_type", ["operation", "logistics"])
 def test_external_expense_preview_import_global_dedupe_and_rollback(monkeypatch, source_type):
+    mock_approved_import_workflows(monkeypatch, source_type)
     duplicate_row = external_expense_test_row("EXT-DUPLICATE", "701", source_type=source_type)
     new_row = external_expense_test_row("EXT-NEW", "702", source_type=source_type, status="COMPLETED", warnings=["缺少收款信息"], beneficiary="")
     new_row["payment_account"] = "公户"
@@ -4486,6 +4500,7 @@ def test_external_expense_import_rejects_mexico_after_source_refetch(monkeypatch
 
 
 def test_external_expense_concurrent_dedupe_and_source_failure_are_atomic(monkeypatch):
+    mock_approved_import_workflows(monkeypatch)
     concurrent_row = external_expense_test_row("EXT-CONCURRENT", "801")
     fetch_barrier = Barrier(2)
 
@@ -4610,7 +4625,7 @@ def test_expected_payment_account_sync_transition_matrix(monkeypatch):
         "fetch_external_expense_metadata",
         lambda approval_nos: metadata_state["rows"],
     )
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos: [])
+    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos, **kwargs: [])
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda approval_nos: [])
 
     with TestClient(app) as client:
@@ -4866,7 +4881,7 @@ def test_identical_expected_account_sync_does_not_bump_business_versions(monkeyp
         }],
     }]
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", lambda approval_nos: metadata)
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos: workflows)
+    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos, **kwargs: workflows)
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda approval_nos: [])
 
     with TestClient(app) as client:
@@ -4924,7 +4939,7 @@ def test_refused_workflow_remains_in_current_batch_and_is_never_carried_forward(
                   "status": "COMPLETED", "result": "refuse", "events": []}]
     metadata_rows = [metadata]
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", lambda nos: metadata_rows)
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda nos: workflows)
+    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda nos, **kwargs: workflows)
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda nos: [])
     with TestClient(app) as client:
         login(client)
@@ -5028,7 +5043,7 @@ def test_external_expense_metadata_sync_statuses_conflicts_and_atomic_failure(mo
         },
     ]
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", lambda approval_nos: metadata)
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos: [])
+    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos, **kwargs: [])
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda approval_nos: [])
 
     with TestClient(app) as client:
@@ -5206,15 +5221,16 @@ def test_external_expense_metadata_sync_statuses_conflicts_and_atomic_failure(mo
 @pytest.mark.parametrize("mode", ["blank", "legacy", "manual", "unproven", "conflict", "unmatched", "source_changed"])
 def test_dingtalk_sync_payment_details_and_proven_legacy_account(monkeypatch, mode):
     approval_no = f"PAYMENT-DETAILS-{mode}"
+    source_id = str(uuid.uuid4().int >> 65)
     legacy = external_expense_test_row(
-        approval_no, "230550", beneficiary="测试收款人", execution_region="中国China",
+        approval_no, source_id, beneficiary="测试收款人", execution_region="中国China",
         source_sheet="悦为智能",
     )
     legacy["request_data"]["payee_name"] = "测试收款人"
     legacy["request_data"]["raw_extra"]["external_source"]["beneficiary"] = "测试收款人"
     metadata = {
-        "approval_no": approval_no, "source_type": "operation", "source_id": "230550",
-        "record_id": "230550", "approval_status": "RUNNING", "execution_region": "中国China",
+        "approval_no": approval_no, "source_type": "operation", "source_id": source_id,
+        "record_id": source_id, "approval_status": "RUNNING", "execution_region": "中国China",
         "beneficiary": "测试收款人", "payee_name": "测试收款人",
         "payee_account": "0012 3456 7890 1234", "bank_name": "测试银行分行",
         "invoice_status": "否", "payee_account_source": "form",
@@ -5224,7 +5240,7 @@ def test_dingtalk_sync_payment_details_and_proven_legacy_account(monkeypatch, mo
     source_metadata = [] if mode == "unmatched" else [metadata, metadata] if mode == "conflict" else [metadata]
     monkeypatch.setattr(main_module, "fetch_external_expenses", lambda keys: [legacy])
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", lambda ids: source_metadata)
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda ids: [])
+    mock_approved_import_workflows(monkeypatch)
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda ids: [])
     monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "off")
     with TestClient(app) as client:
@@ -5232,7 +5248,7 @@ def test_dingtalk_sync_payment_details_and_proven_legacy_account(monkeypatch, mo
         batch_id = client.post("/api/batches", json={"name": approval_no}).json()["batch"]["id"]
         if mode in {"legacy", "manual"}:
             imported = client.post(f"/api/batches/{batch_id}/imports/external-expenses", json={
-                "items": [{"source_type": "operation", "source_id": "230550"}],
+                "items": [{"source_type": "operation", "source_id": source_id}],
             })
             assert imported.status_code == 200, imported.text
             assert imported.json()["imported_rows"] == 1
@@ -5250,6 +5266,7 @@ def test_dingtalk_sync_payment_details_and_proven_legacy_account(monkeypatch, mo
                     "payee_account": account, "bank_name": "人工银行", "invoice_status": "人工开票记录",
                 })
                 assert changed.status_code == 200
+        monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda ids, **kwargs: [])
         for _ in range(2):
             synced = client.post(f"/api/batches/{batch_id}/external-expenses/sync-metadata")
             assert synced.status_code == 200, synced.text
@@ -5286,29 +5303,31 @@ def test_dingtalk_sync_payment_details_and_proven_legacy_account(monkeypatch, mo
 @pytest.mark.parametrize("fallback", ["测试收款人", "测试收款人 旧银行 旧账号"], ids=["name", "combined"])
 def test_dingtalk_sync_upgrades_fallback_when_source_later_supplies_account(monkeypatch, imported, fallback):
     approval_no = f"LATER-ACCOUNT-{imported}-{fallback}"
+    source_id = str(uuid.uuid4().int >> 65)
     legacy = external_expense_test_row(
-        approval_no, "230552", beneficiary="测试收款人", execution_region="中国China", source_sheet="悦为智能",
+        approval_no, source_id, beneficiary="测试收款人", execution_region="中国China", source_sheet="悦为智能",
     )
     external = legacy["request_data"]["raw_extra"]["external_source"]
     external.update(beneficiary="测试收款人", payee_account=fallback, payee_account_source="beneficiary_fallback")
     legacy["request_data"]["payee_account"] = fallback
-    metadata = {**external, "source_type": "operation", "source_id": "230552"}
+    metadata = {**external, "source_type": "operation", "source_id": source_id}
     monkeypatch.setattr(main_module, "fetch_external_expenses", lambda keys: [legacy])
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", lambda ids: [metadata.copy()])
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda ids: [])
+    mock_approved_import_workflows(monkeypatch)
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda ids: [])
     with TestClient(app) as client:
         login(client)
         batch_id = client.post("/api/batches", json={"name": approval_no}).json()["batch"]["id"]
         if imported:
             response = client.post(f"/api/batches/{batch_id}/imports/external-expenses", json={
-                "items": [{"source_type": "operation", "source_id": "230552"}],
+                "items": [{"source_type": "operation", "source_id": source_id}],
             })
         else:
             response = client.post(f"/api/batches/{batch_id}/requests", json={
                 "dingding_id": approval_no, "source_sheet": "悦为智能", "amount": 123.45,
             })
         assert response.status_code == 200, response.text
+        monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda ids, **kwargs: [])
         response = client.post(f"/api/batches/{batch_id}/external-expenses/sync-metadata")
         assert response.status_code == 200, response.text
         assert client.get(f"/api/batches/{batch_id}/requests").json()["requests"][0]["payee_account"] == (fallback if imported else None)
@@ -5321,7 +5340,7 @@ def test_dingtalk_sync_upgrades_fallback_when_source_later_supplies_account(monk
 @pytest.mark.parametrize("manual_edit", [False, True], ids=["inherited", "edited"])
 def test_dingtalk_sync_repairs_inherited_account_after_source_cache_refresh(monkeypatch, manual_edit):
     approval_no = f"ROLLED-ACCOUNT-{manual_edit}"
-    source_id = "223128"
+    source_id = str(uuid.uuid4().int >> 65)
     legacy = external_expense_test_row(
         approval_no, source_id, beneficiary="原单收款人", execution_region="中国China", source_sheet="悦为智能",
     )
@@ -5332,7 +5351,7 @@ def test_dingtalk_sync_repairs_inherited_account_after_source_cache_refresh(monk
                 "payee_account_source": "form", "bank_name": "测试分行"}
     monkeypatch.setattr(main_module, "fetch_external_expenses", lambda keys: [legacy])
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", lambda ids: [metadata])
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda ids: [])
+    mock_approved_import_workflows(monkeypatch)
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda ids: [])
     monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "off")
     with TestClient(app) as client:
@@ -5342,6 +5361,7 @@ def test_dingtalk_sync_repairs_inherited_account_after_source_cache_refresh(monk
             "items": [{"source_type": "operation", "source_id": source_id}],
         })
         assert imported.json()["imported_rows"] == 1
+        monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda ids, **kwargs: [])
         copy_batch = root_batch
         for index in range(2):
             rolled = client.post(f"/api/batches/{copy_batch}/rollover", json={
@@ -5369,6 +5389,7 @@ def test_dingtalk_sync_repairs_inherited_account_after_source_cache_refresh(monk
 
 
 def test_dingtalk_payment_details_survive_import_and_drawer_save(monkeypatch):
+    mock_approved_import_workflows(monkeypatch)
     mapped = map_external_expense({
         "source_type": "operation", "source_id": "230551", "approval_no": "DETAIL-IMPORT-SAVE",
         "approval_status": "RUNNING", "execution_region": "中国China",
@@ -5453,7 +5474,7 @@ def test_dingtalk_sync_fills_blank_payee_and_manager_fields_without_overwriting_
         for index, approval_no in enumerate(approval_nos, start=1)
     ]
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", lambda values: metadata)
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda values: workflows)
+    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda values, **kwargs: workflows)
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda values: [])
 
     with TestClient(app) as client:
@@ -5796,7 +5817,7 @@ def test_dingtalk_metadata_sync_adds_only_unsynced_request_attachments(monkeypat
             return content, "application/pdf"
 
     monkeypatch.setattr(main_module, "fetch_external_expense_metadata", lambda approval_nos: metadata)
-    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos: workflows)
+    monkeypatch.setattr(main_module, "fetch_dingtalk_workflows", lambda approval_nos, **kwargs: workflows)
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda approval_nos: source_attachments)
     monkeypatch.setattr(main_module, "DingtalkAttachmentClient", FakeAttachmentClient)
 
@@ -5986,7 +6007,7 @@ def test_dingtalk_workflow_sync_creates_idempotent_remaining_payment(monkeypatch
     monkeypatch.setattr(
         main_module,
         "fetch_dingtalk_workflows",
-        lambda approval_nos: [{
+        lambda approval_nos, **kwargs: [{
             "approval_no": approval_no,
             "process_instance_id": "process-1",
             "status": "RUNNING",
@@ -6991,7 +7012,7 @@ def test_mexico_tracking_row_attachment_sync_is_idempotent_and_authorized(
                 ).lastrowid
             )
 
-        def fake_workflows(approval_nos):
+        def fake_workflows(approval_nos, **kwargs):
             approval_no = next(iter(approval_nos))
             return [
                 {

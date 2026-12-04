@@ -76,12 +76,12 @@ function extractFunction(name) {
 }
 const uiCode = `
 export async function submit(context) {
-  const { busy, selectedKeys, importPlan, setError, setImporting, setResult, api, batch, setSelectedKeys, setGroupAssignments, setBulkGroup, onImported, queryPreview, setMessage } = context;
+  const { busy, selection, issue, sourceRef, window, t, importPlan, setError, setImporting, setResult, api, batch, setSelectedKeys, setGroupAssignments, setBulkGroup, onImported, onClose, queryPreview, setMessage } = context;
   ${extractFunction("importSelected")}
   await importSelected();
 }
 export async function query(context) {
-  const { importing, validateFilters, previewQueryRef, setLoading, setError, setResult, setSelectedKeys, setGroupAssignments, setBulkGroup, batch, dateFrom, dateTo, sourceTypes, approvalNo, applicantIds, resultFilter, api, setPreview, setPreviewPage, setResultFilter } = context;
+  const { importing, issue, validateFilters, previewQueryRef, setLoading, setError, setResult, setSelectedKeys, setGroupAssignments, setBulkGroup, batch, dateFrom, dateTo, sourceTypes, approvalNo, applicantIds, resultFilter, api, setPreview, setPreviewPage, setResultFilter } = context;
   ${extractFunction("queryPreview")}
   await queryPreview(true);
 }`;
@@ -95,9 +95,9 @@ test("the actual submit handler prevents busy or unassigned records from reachin
   const choices = { "purchase:1": "广州凌翔" };
   const selectedKeys = new Set(["operation:1", "purchase:1"]);
   const context = {
-    busy: false, selectedKeys,
+    busy: false, selection: selectedKeys,
     importPlan: helpers.externalExpenseImportPlan([automatic, uncertain], selectedKeys, {}, options),
-    setError: (value) => errors.push(value), setImporting: () => {}, setResult: () => {}, batch: { id: 34 },
+    setError: (value) => errors.push(value), setImporting: () => {}, setResult: () => {}, batch: { id: 34, name: "目标批次" },
     api: { importExternalExpenses: async (id, items) => { sent.push({ id, items }); return { imported_rows: 2, duplicate_rows: 0, invalid_rows: 0 }; } },
     setSelectedKeys: () => {}, setGroupAssignments: () => {}, setBulkGroup: () => {}, onImported: async () => {}, queryPreview: async () => {}, setMessage: () => {},
   };
@@ -106,6 +106,12 @@ test("the actual submit handler prevents busy or unassigned records from reachin
   assert.match(errors.at(-1), /选择导入归组/);
   context.importPlan = helpers.externalExpenseImportPlan([automatic, uncertain], selectedKeys, choices, options);
   await ui.submit({ ...context, busy: true });
+  assert.equal(sent.length, 0);
+  let prompt;
+  await ui.submit({ ...context, issue: { ...uncertain, approval_no: "DT-OLD" }, sourceRef: "DT-LIVE", t: (zh) => zh,
+    window: { confirm: (message) => { prompt = message; return false; } } });
+  assert.match(prompt, /DT-LIVE.*目标批次/);
+  assert.match(prompt, /同时登记实付金额/);
   assert.equal(sent.length, 0);
   await ui.submit(context);
   assert.deepEqual(sent, [{ id: 34, items: [
@@ -119,17 +125,23 @@ test("a new query clears stale choices immediately and late old responses cannot
   const previews = [];
   const selections = [];
   const assignments = [];
+  const queries = [];
   const context = {
     importing: false, validateFilters: () => "", previewQueryRef: { current: 0 }, setLoading: () => {}, setError: () => {}, setResult: () => {},
     setSelectedKeys: (value) => selections.push(value), setGroupAssignments: (value) => assignments.push(value), setBulkGroup: () => {},
     batch: { id: 34 }, dateFrom: "2026-11-01", dateTo: "2026-11-25", sourceTypes: ["operation"], approvalNo: "", applicantIds: [], resultFilter: "importable",
-    api: { previewExternalExpenses: () => new Promise((resolve) => resolvers.push(resolve)) },
+    api: { previewExternalExpenses: (payload) => { queries.push(payload); return new Promise((resolve) => resolvers.push(resolve)); } },
     setPreview: (value) => previews.push(value), setPreviewPage: () => {}, setResultFilter: () => {},
   };
   const first = ui.query(context);
   assert.equal(selections[0].size, 0);
   assert.deepEqual(assignments[0], {});
-  const second = ui.query(context);
+  const second = ui.query({ ...context, issue: { source_type: "operation", source_id: "42", approval_no: null } });
+  assert.equal(queries[0].source_id, undefined);
+  assert.equal(queries[0].result_filter, "importable");
+  assert.equal(queries[1].source_id, "42");
+  assert.deepEqual(queries[1].source_types, ["operation"]);
+  assert.equal(queries[1].result_filter, "matched");
   resolvers[1]({ marker: "new" });
   await second;
   resolvers[0]({ marker: "old" });

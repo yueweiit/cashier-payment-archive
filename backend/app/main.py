@@ -63,9 +63,16 @@ from .daily_payables import (
     validate_daily_export_range,
 )
 from .daily_payables_export import MAX_CONCURRENT_EXPORTS, export_daily_payables_workbook
-from .workbench_payment_review import REVIEW_ACTION, PaymentReview, payment_predates_request, payment_reviews, prepare_payment_reviews
+from .workbench_payment_review import (
+    REVIEW_ACTION, PaymentReview, confirmed_payment_candidates, dingtalk_payable_numbers,
+    matching_payment_events, payment_reviews, prepare_payment_reviews, prior_period_auto_imports,
+)
+from .dingtalk_payment_review import confirmed_remaining_payment
 from .dingtalk_import_state import (
-    daily_import_summary, designate_daily_import_batch, record_import_review, resolve_import_issue, shanghai_today,
+    PAID_REVIEW_PREFIX, application_date_sql, current_import_issues, daily_import_batch, daily_import_period,
+    daily_import_summary, designate_daily_import_batch, erp_owns_import, import_payment_evidence, imported_source_map,
+    linked_dingtalk_workflow_instance, payment_event_recorded, record_import_review, resolve_import_issue,
+    review_workflow, shanghai_today, tracked_import_issues,
 )
 from .excel_io import (
     CORE_FIELDS,
@@ -87,6 +94,7 @@ from .external_expenses import (
     DingtalkAttachmentClient,
     ExternalExpenseError,
     PostgresDiscoveryGateway,
+    china_workbench_external_expense_allowed,
     classify_dingtalk_payment_event,
     currency_amount_from_summary_text,
     currency_from_execution_region,
@@ -405,6 +413,7 @@ class ExternalExpensePreviewIn(BaseModel):
     date_from: str = ""
     date_to: str = ""
     source_types: list[str] = Field(default_factory=lambda: list(ALLOWED_SOURCE_TYPES))
+    source_id: str = ""
     approval_no: str = ""
     applicant_ids: list[str] = Field(default_factory=list)
     result_filter: str = "matched"
@@ -1160,7 +1169,7 @@ def batch_public_for_user(
     data = row_to_dict(row) if not isinstance(row, dict) else dict(row)
     data["sheet_order"] = batch_sheet_order(data)
     access_sql, access_params = sheet_access_filter(conn, user, "p.source_sheet")
-    active_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')}"
+    active_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')} AND NOT prior_period_auto_import(p.id)"
     region_sql = workbench_scope(conn, "p")
     restricted = user_has_restricted_sheet_access(user)
     registered_sheet = ("p.source_sheet" if restricted else "workbench_registered_sheet(p.source_sheet, p.raw_extra_json)")
@@ -1886,7 +1895,7 @@ def list_batches(user: Dict[str, Any] = Depends(current_china_user)) -> Dict[str
         conn.execute("BEGIN")
         prepare_payment_reviews(conn)
         access_sql, access_params = sheet_access_filter(conn, user, "p.source_sheet")
-        active_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')}"
+        active_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')} AND NOT prior_period_auto_import(p.id)"
         region_sql = workbench_scope(conn, "p")
         rows = conn.execute(
             f"""
@@ -2001,11 +2010,14 @@ def rollover_batch(
         erp_owned_ids = erp_owned_request_ids(conn, source_batch_id)
         skipped_erp_owned_rows = 0
         held = payment_reviews(conn, source_batch_id, for_rollover=True, workflows=workflows_by_approval) if payload.copy_mode == "unfinished" else {}
+        prior_imports = prior_period_auto_imports(conn, source_batch_id) if payload.copy_mode == "unfinished" else set()
         skipped_payment_review_rows = 0
         seen_request_keys: set[tuple[str, str, str]] = set()
         for source_row in source_rows:
             if int(source_row["id"]) in erp_owned_ids:
                 skipped_erp_owned_rows += 1
+                continue
+            if source_row["id"] in prior_imports:
                 continue
             if source_row["id"] in held:
                 skipped_payment_review_rows += 1
@@ -2117,16 +2129,17 @@ def set_daily_import_target(
 
 @app.get("/api/dingtalk-auto-import/issues")
 def list_daily_import_issues(
+    batch_id: Optional[int] = None,
     user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
 ) -> Dict[str, Any]:
+    today = shanghai_today()
     with connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT source_type, source_id, approval_no, application_date, reason, first_seen_day, last_seen_day
-            FROM dingtalk_import_issues WHERE resolved_at IS NULL
-            ORDER BY first_seen_day, source_type, source_id
-            """
-        ).fetchall()
+        if batch_id is not None:
+            require_batch(conn, batch_id)
+        target = daily_import_batch(conn, today)
+        if target is None or (batch_id is not None and target["id"] != batch_id):
+            return {"issues": []}
+        rows = current_import_issues(conn, *daily_import_period(conn, target, today))
     return {"issues": rows_to_dicts(rows)}
 
 
@@ -2186,7 +2199,7 @@ def get_batch(batch_id: int, user: Dict[str, Any] = Depends(current_china_user))
         conn.execute("BEGIN")
         prepare_payment_reviews(conn, batch_id)
         access_sql, access_params = sheet_access_filter(conn, user, "p.source_sheet")
-        active_join_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')}"
+        active_join_sql = f"NOT {dingtalk_terminated_sql('p.raw_extra_json')} AND NOT prior_period_auto_import(p.id)"
         region_join_sql = workbench_scope(conn, "p")
         row = conn.execute(
             f"""
@@ -2204,7 +2217,7 @@ def get_batch(batch_id: int, user: Dict[str, Any] = Depends(current_china_user))
         if not row:
             raise HTTPException(status_code=404, detail="批次不存在")
         stats_access_sql, stats_access_params = sheet_access_filter(conn, user, "source_sheet")
-        active_stats_sql = f"NOT {dingtalk_terminated_sql()}"
+        active_stats_sql = f"NOT {dingtalk_terminated_sql()} AND NOT prior_period_auto_import(id)"
         region_stats_sql = workbench_scope(conn)
         stats = conn.execute(
             f"""
@@ -2559,12 +2572,6 @@ def request_external_source(row: sqlite3.Row) -> Dict[str, Any]:
     return source if isinstance(source, dict) else {}
 
 
-def linked_dingtalk_workflow_instance(source: Dict[str, Any]) -> str:
-    if source.get("lookup_status") == "conflict":
-        return ""
-    return str(source.get("process_instance_id") or source.get("workflow_process_instance_id") or "").strip()
-
-
 def workbench_pending_sql(prefix: str = "payment_requests.") -> str:
     return (f"CASE WHEN {dingtalk_payment_refused_sql(prefix + 'raw_extra_json')} OR workbench_payment_review({prefix}id) "
             f"THEN 0 ELSE COALESCE({prefix}pending_amount, 0) END")
@@ -2645,7 +2652,7 @@ def payment_request_filter_parts(
     terminated = dingtalk_terminated_sql()
     refused = dingtalk_payment_refused_sql()
     if dingtalk_lifecycle == "active":
-        conditions.append(f"NOT {terminated}")
+        conditions.append(f"NOT {terminated} AND NOT prior_period_auto_import(payment_requests.id)")
     elif dingtalk_lifecycle == "inactive":
         conditions.append(f"({terminated} OR {refused})")
     if q:
@@ -6028,12 +6035,24 @@ def load_external_expense_preview_rows(
     approval_nos = [row.get("approval_no") for row in source_rows]
     approval_nos.extend(number for row in source_rows for number in (row.get("related_approval_nos") or []))
     duplicates = external_expense_duplicate_map(conn, approval_nos)
+    source_duplicates = imported_source_map(conn, source_rows)
     rows = []
     for source in source_rows:
         # Both preview and commit may inspect this same source snapshot.
         row = {**source, "errors": list(source.get("errors") or []), "warnings": list(source.get("warnings") or [])}
         mark_china_workbench_external_expense(row)
         mapped, mapping, _ = apply_employee_department_mapping(conn, row.pop("request_data", None) or {})
+        raw = mapped.get("raw_extra") or {}
+        external = raw.get("external_source") or {}
+        source_ids = {str(external[field]) for field in ("record_id", "source_id") if external.get(field)}
+        if ((source_ids and source_ids != {str(row["source_id"])})
+                or (external.get("source_type") and external["source_type"] != row["source_type"])):
+            row["source_conflict"] = True
+            row["errors"].append("来源记录标识不一致，请核对")
+        elif include_request_data:
+            mapped["raw_extra"] = {**raw, "external_source": {
+                **external, "source_type": row["source_type"], "record_id": str(row["source_id"]),
+            }}
         if mapping:
             row["original_applicant_department"] = row.get("applicant_department")
             row["applicant_department"] = mapping["second_level_department"]
@@ -6046,13 +6065,58 @@ def load_external_expense_preview_rows(
         related_existing = [number for number in (row.get("related_approval_nos") or []) if number in duplicates]
         if related_existing:
             row["warnings"].append(f"关联审批已存在：{'、'.join(related_existing)}")
-        row["duplicate"] = duplicates.get(approval_no)
+        row["duplicate"] = duplicates.get(approval_no) or source_duplicates.get((row["source_type"], str(row["source_id"])))
         row["importable"] = not row["errors"] and row["duplicate"] is None
         row["needs_workbench_sheet"] = row["importable"] and row["workbench_sheet"] is None
         if include_request_data:
             row["request_data"] = mapped
         rows.append(row)
     return rows
+
+
+def fetch_manual_import_workflows(rows: list[dict], *, verify_all: bool) -> dict:
+    """Read upstream outside the write transaction, only for selected sources that require verification."""
+    with connect() as conn:
+        tracked = tracked_import_issues(conn, rows)
+        if not tracked and not verify_all:
+            return {}
+        preview = load_external_expense_preview_rows(conn, rows)
+    matches = {r["approval_no"]: [] for r in preview if r["approval_no"] and r["importable"] and
+               (verify_all or (r["source_type"], str(r["source_id"])) in tracked)}
+    if matches:
+        for workflow in fetch_dingtalk_workflows(sorted(matches), include_deleted=True):
+            if workflow["approval_no"] in matches:
+                matches[workflow["approval_no"]].append(workflow)
+    return matches
+
+
+def review_manual_import_sources(conn, rows: list[dict], workflows: dict, *, verify_all: bool):
+    tracked = tracked_import_issues(conn, rows)
+    if not tracked and not verify_all:
+        return rows, {}
+    checked = []
+    receipts = {}
+    apply_payments = dingtalk_auto_payment_mode() == "apply"
+    for original, preview in zip(rows, load_external_expense_preview_rows(conn, rows)):
+        key = (original["source_type"], str(original["source_id"]))
+        prior = tracked.get(key)
+        if not preview["importable"] or (prior is None and not verify_all):
+            checked.append(original)
+            continue
+        number = original["approval_no"]
+        matches = workflows.get(number, [])
+        row, problem = review_workflow(original, matches)
+        if not problem and erp_owns_import(conn, original, row):
+            problem = "付款由 ERP 管理，请在 ERP 核对"
+        if not problem:
+            payment, problem = import_payment_evidence(conn, row, matches[0], apply_payments=apply_payments)
+            if prior is not None and prior["reason"].startswith(PAID_REVIEW_PREFIX) and (
+                    not payment or prior["approval_no"] != number):
+                problem = "来源已有全额付款证据，当前审批无法确认这笔付款，请核对此前流水"
+            if payment and not problem:
+                receipts[key] = (number, payment.event["event_key"])
+        checked.append({**row, "errors": [*(row.get("errors") or []), problem]} if problem else row)
+    return checked, receipts
 
 
 @app.post("/api/external-expenses/preview")
@@ -6064,18 +6128,31 @@ def preview_external_expense_rows(
     with connect() as conn:
         require_batch(conn, payload.batch_id)
     try:
-        source_result = preview_external_expenses(
-            date_from=date_from,
-            date_to=date_to,
-            source_types=payload.source_types,
-            approval_no=payload.approval_no,
-            applicant_ids=payload.applicant_ids,
-        )
+        exact_source = bool(payload.source_id.strip())
+        if exact_source:
+            key = {"source_type": payload.source_types[0].strip(), "source_id": payload.source_id.strip()}
+            rows = [row for row in fetch_external_expenses([key]) if row["source_type"] == key["source_type"]
+                    and str(row["source_id"]) == key["source_id"] and china_workbench_external_expense_allowed(row)]
+            source_result = {"rows": rows, "applicant_options": []}
+        else:
+            source_result = preview_external_expenses(
+                date_from=date_from,
+                date_to=date_to,
+                source_types=payload.source_types,
+                approval_no=payload.approval_no,
+                applicant_ids=payload.applicant_ids,
+            )
+        exact_lookup = exact_source or bool(payload.approval_no.strip())
+        workflows = fetch_manual_import_workflows(source_result["rows"], verify_all=exact_lookup)
     except ExternalExpenseError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     with connect() as conn:
-        public_rows = load_external_expense_preview_rows(conn, source_result["rows"])
+        checked, receipts = review_manual_import_sources(conn, source_result["rows"], workflows, verify_all=exact_lookup)
+        public_rows = load_external_expense_preview_rows(conn, checked)
+        for row in public_rows:
+            if (row["source_type"], str(row["source_id"])) in receipts:
+                row["warnings"].append("钉钉已付款，导入时将登记实付")
         applicant_options = []
         for option in source_result["applicant_options"]:
             mapping, _ = resolve_employee_department(
@@ -6158,7 +6235,9 @@ def import_external_expense_rows(
             raise HTTPException(status_code=400, detail="只能向草稿批次导入中间表数据")
         initial_batch_version = int(initial_batch["version"] or 1)
     try:
-        source_rows = fetch_external_expenses(keys)
+        source_rows = [row for row in fetch_external_expenses(keys)
+                       if (row["source_type"], str(row["source_id"])) in selected_sheets]
+        workflows = fetch_manual_import_workflows(source_rows, verify_all=True)
     except ExternalExpenseError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -6169,9 +6248,16 @@ def import_external_expense_rows(
         if batch["status"] != "draft":
             raise HTTPException(status_code=400, detail="只能向草稿批次导入中间表数据")
         checked_expected_version(batch, initial_batch_version, "request_batch", batch_id)
+        checked_rows, receipts = review_manual_import_sources(conn, source_rows, workflows, verify_all=True)
         result = persist_external_expense_rows(
-            conn, batch, source_rows, selected_sheets, actor_id=user["id"], actor_role=user["role"],
+            conn, batch, checked_rows, selected_sheets, actor_id=user["id"], actor_role=user["role"],
         )
+        skipped = {(r["source_type"], str(r["source_id"])) for r in [*result["errors"], *result["duplicates"]]}
+        expected = [receipt for key, receipt in receipts.items() if key not in skipped]
+        if expected:
+            reconcile_confirmed_workflow_payments(conn, batch_id, {no: workflows[no] for no, _ in expected}, actor_id=user["id"])
+            if any(not payment_event_recorded(conn, no, key) for no, key in expected):
+                raise HTTPException(status_code=409, detail="新增请款未能同时登记已确认的钉钉付款，本次导入已回退")
         operation.set_result(result)
     return result
 
@@ -6594,6 +6680,102 @@ def legacy_dingtalk_account_is_automatic(conn, row, previous_source, metadata) -
     return False
 
 
+def store_workflow_event(conn, request_id, event, classification, classification_reason, linked_payment_id, timestamp):
+    event_key = str(event.get("event_key") or "")
+    conn.execute(
+        """
+        INSERT INTO dingtalk_workflow_events (
+            request_id, event_key, process_instance_id, activity_id, event_type,
+            stage_name, result, operator_id, operator_name, event_time, sequence_index, comment,
+            images_json, attachments_json, trusted_finance, classification,
+            classification_reason, payment_record_id, is_current, active, synced_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        ON CONFLICT(request_id, event_key) DO UPDATE SET
+            process_instance_id = excluded.process_instance_id,
+            activity_id = excluded.activity_id,
+            event_type = excluded.event_type,
+            stage_name = excluded.stage_name,
+            result = excluded.result,
+            operator_id = excluded.operator_id,
+            operator_name = excluded.operator_name,
+            event_time = excluded.event_time,
+            sequence_index = excluded.sequence_index,
+            comment = excluded.comment,
+            images_json = excluded.images_json,
+            attachments_json = excluded.attachments_json,
+            trusted_finance = excluded.trusted_finance,
+            classification = excluded.classification,
+            classification_reason = excluded.classification_reason,
+            payment_record_id = COALESCE(excluded.payment_record_id, dingtalk_workflow_events.payment_record_id),
+            is_current = excluded.is_current,
+            active = 1,
+            synced_at = excluded.synced_at,
+            updated_at = excluded.updated_at
+        """,
+        (
+            request_id,
+            event_key,
+            event.get("process_instance_id"),
+            event.get("activity_id"),
+            event.get("event_type"),
+            event.get("stage_name"),
+            event.get("result"),
+            event.get("operator_id"),
+            event.get("operator_name"),
+            event.get("event_time"),
+            int(event.get("sequence_index") or 0),
+            event.get("comment"),
+            json.dumps(event.get("images") or [], ensure_ascii=False, default=str),
+            json.dumps(event.get("attachments") or [], ensure_ascii=False, default=str),
+            1 if event.get("trusted_finance") else 0,
+            classification,
+            classification_reason,
+            linked_payment_id,
+            1 if event.get("current") else 0,
+            timestamp,
+            timestamp,
+            timestamp,
+        ),
+    )
+
+
+def reconcile_confirmed_workflow_payments(conn, batch_id, workflows, *, actor_id=None, touch=True, include_prior_imports=False):
+    """Register actual payments reported in fresh approvals inside the caller's write transaction."""
+    if dingtalk_auto_payment_mode() != "apply" or not workflows:
+        return {}
+    posted = {}
+    candidates = confirmed_payment_candidates(conn, batch_id, workflows, include_prior_imports=include_prior_imports)
+    for request_id, (row, confirmation) in candidates.items():
+        event = confirmation.event
+        approval = row["approval_no"]
+        instance = workflows[approval][0]["process_instance_id"]
+        key = event["event_key"]
+        operator = str(event.get("operator_name") or "").strip()
+        amount = row["amount"]
+        payment_id = insert_payment_record_internal(
+            conn, request_id, amount=amount, payment_date=confirmation.payment_date,
+            payer=None, payment_account=None, bank_reference=f"dingtalk_workflow:{key}",
+            remark=f"钉钉付款评论｜{operator}｜{event.get('comment') or ''}",
+            source_type="dingtalk_workflow", user_id=None,
+        )
+        timestamp = now_iso()
+        store_workflow_event(conn, request_id, {**event, "process_instance_id": instance},
+                             "applied", "已按钉钉付款评论登记", payment_id, timestamp)
+        conn.execute("""
+            UPDATE dingtalk_import_reviews SET reviewed_at=?
+            WHERE logical_request_id=? AND reviewed_at IS NULL
+        """, (timestamp, row["root"]))
+        write_audit(conn, actor_id, "payment.auto_create_from_dingtalk", "payment_record", payment_id,
+                    batch_id=batch_id, new_value={"request_id": request_id, "approval_no": approval,
+                        "process_instance_id": instance, "corp_id": workflows[approval][0].get("corp_id"),
+                        "event_key": key, "amount": amount,
+                        "currency": row["currency"], "payment_date": confirmation.payment_date, "operator": operator})
+        posted[request_id] = key
+    if posted and touch:
+        touch_batch(conn, batch_id)
+    return posted
+
+
 def dingtalk_sync_business_state(
     conn: sqlite3.Connection,
     request_id: int,
@@ -6726,7 +6908,7 @@ def _sync_external_expense_metadata_blocking(
                 progress_message="正在查询流程状态和评论",
                 timings=timings,
             )
-        source_workflows = fetch_dingtalk_workflows(approval_nos)
+        source_workflows = fetch_dingtalk_workflows(approval_nos, include_deleted=True)
         timings["workflow_query_ms"] = round((perf_counter() - phase_started) * 1000, 1)
 
         source_attachments = []
@@ -6886,6 +7068,7 @@ def _sync_external_expense_metadata_blocking(
     skipped = 0
     attachment_synced = 0
     candidate_request_ids: set[int] = set()
+    previously_counted_reviews: set[tuple[int, str]] = set()
     commit_started = perf_counter()
     if operation_id:
         update_batch_operation_progress(
@@ -6910,7 +7093,6 @@ def _sync_external_expense_metadata_blocking(
         batch = require_batch(conn, batch_id)
         if batch["status"] != "draft":
             raise HTTPException(status_code=400, detail="只能同步草稿批次的钉钉状态")
-        existing_payment_holds = payment_reviews(conn, batch_id)
         current_rows = conn.execute(
             """
             SELECT r.*, (EXISTS (
@@ -6968,6 +7150,9 @@ def _sync_external_expense_metadata_blocking(
                 if len(request_workflows) == 1
                 else ""
             )
+            previous_instance = linked_dingtalk_workflow_instance(existing_source)
+            if previous_instance and workflow_process_instance_id and previous_instance != workflow_process_instance_id:
+                metadata_matches_existing_source = False
             if approval_no in matched and metadata_matches_existing_source:
                 external_source = {
                     **existing_source,
@@ -7174,8 +7359,12 @@ def _sync_external_expense_metadata_blocking(
                 ).fetchone()
                 paid_amount = round(float(paid_row["total"] or 0), 2)
                 pending_amount = max(0.0, round(request_amount - paid_amount, 2))
-                manual_payment = (bool(row["requires_manual_payment"]) or request_id in existing_payment_holds
-                                  or payment_predates_request(row, external_source, workflow))
+                manual_payment = bool(row["requires_manual_payment"])
+                remaining_evidence = None
+                if paid_amount > 0 and pending_amount > 0 and not manual_payment and auto_payment_mode == "apply":
+                    matched_events = matching_payment_events(external_source, approval_no, [], [workflow])
+                    remaining_evidence = confirmed_remaining_payment(matched_events, approval_no=approval_no,
+                        remaining=pending_amount, currency=row["currency"])
                 for event in workflow.get("events") or []:
                     workflow_events += 1
                     event_key = str(event.get("event_key") or "")
@@ -7250,6 +7439,11 @@ def _sync_external_expense_metadata_blocking(
                             classification = "ignored"
                             classification_reason = "同一请款已有更早的付款候选"
                             skipped += 1
+                        elif paid_amount == 0 and auto_payment_mode == "apply":
+                            # Full settlement is decided from the entire, identity-checked workflow below.
+                            classification = "review_required"
+                            classification_reason = "付款评论待核对"
+                            review_required += 1
                         elif manual_payment or auto_payment_mode == "preview":
                             candidate_request_ids.add(request_id)
                             payment_candidates += 1
@@ -7258,10 +7452,17 @@ def _sync_external_expense_metadata_blocking(
                                 "请由财务核对后在付款记录中手动登记" if manual_payment
                                 else "预览模式：核对后切换 apply 可自动生成付款"
                             )
+                        elif auto_payment_mode == "apply" and not (
+                            remaining_evidence and remaining_evidence.payment_date and event_key and
+                            remaining_evidence.event.get("event_key") == event_key
+                        ):
+                            classification = "review_required"
+                            classification_reason = "付款评论未能确认剩余金额"
+                            review_required += 1
                         elif auto_payment_mode == "apply":
                             candidate_request_ids.add(request_id)
                             payment_candidates += 1
-                            payment_date = str(event.get("event_time") or "")[:10] or None
+                            payment_date = remaining_evidence.payment_date
                             comment = str(event.get("comment") or "").strip()
                             linked_payment_id = insert_payment_record_internal(
                                 conn,
@@ -7307,61 +7508,9 @@ def _sync_external_expense_metadata_blocking(
                     else:
                         skipped += 1
 
-                    conn.execute(
-                        """
-                        INSERT INTO dingtalk_workflow_events (
-                            request_id, event_key, process_instance_id, activity_id, event_type,
-                            stage_name, result, operator_id, operator_name, event_time, sequence_index, comment,
-                            images_json, attachments_json, trusted_finance, classification,
-                            classification_reason, payment_record_id, is_current, active, synced_at, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                        ON CONFLICT(request_id, event_key) DO UPDATE SET
-                            process_instance_id = excluded.process_instance_id,
-                            activity_id = excluded.activity_id,
-                            event_type = excluded.event_type,
-                            stage_name = excluded.stage_name,
-                            result = excluded.result,
-                            operator_id = excluded.operator_id,
-                            operator_name = excluded.operator_name,
-                            event_time = excluded.event_time,
-                            sequence_index = excluded.sequence_index,
-                            comment = excluded.comment,
-                            images_json = excluded.images_json,
-                            attachments_json = excluded.attachments_json,
-                            trusted_finance = excluded.trusted_finance,
-                            classification = excluded.classification,
-                            classification_reason = excluded.classification_reason,
-                            payment_record_id = COALESCE(excluded.payment_record_id, dingtalk_workflow_events.payment_record_id),
-                            is_current = excluded.is_current,
-                            active = 1,
-                            synced_at = excluded.synced_at,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            request_id,
-                            event_key,
-                            event.get("process_instance_id"),
-                            event.get("activity_id"),
-                            event.get("event_type"),
-                            event.get("stage_name"),
-                            event.get("result"),
-                            event.get("operator_id"),
-                            event.get("operator_name"),
-                            event.get("event_time"),
-                            int(event.get("sequence_index") or 0),
-                            event.get("comment"),
-                            json.dumps(event.get("images") or [], ensure_ascii=False, default=str),
-                            json.dumps(event.get("attachments") or [], ensure_ascii=False, default=str),
-                            1 if event.get("trusted_finance") else 0,
-                            classification,
-                            classification_reason,
-                            linked_payment_id,
-                            1 if event.get("current") else 0,
-                            timestamp,
-                            timestamp,
-                            timestamp,
-                        ),
-                    )
+                    if classification == "review_required":
+                        previously_counted_reviews.add((request_id, event_key))
+                    store_workflow_event(conn, request_id, event, classification, classification_reason, linked_payment_id, timestamp)
 
             conn.execute(
                 """
@@ -7399,6 +7548,12 @@ def _sync_external_expense_metadata_blocking(
                 actor_id=user["id"],
             )
             updated_requests += 1
+
+        confirmed = reconcile_confirmed_workflow_payments(conn, batch_id, workflows_by_approval, actor_id=user["id"], touch=False)
+        if confirmed:
+            auto_payments += len(confirmed)
+            payment_candidates += len(confirmed)
+            review_required -= len(previously_counted_reviews & set(confirmed.items()))
 
         for attachment in downloaded_attachments:
             file_object = register_file_object(conn, attachment)
@@ -8936,11 +9091,18 @@ def export_batch(
             )
             review_root = "COALESCE(NULLIF(payment_requests.logical_request_id, 0), payment_requests.id)"
             if dingtalk_auto_import_day:
-                conditions.append(
-                    "copied_from_request_id IS NULL AND EXISTS (SELECT 1 FROM dingtalk_import_reviews r "
-                    f"WHERE r.logical_request_id = {review_root} AND r.run_day = ?)"
-                )
-                params.append(dingtalk_auto_import_day)
+                today = shanghai_today()
+                target = daily_import_batch(conn, today)
+                if target is None or target["id"] != batch_id:
+                    conditions.append("0 = 1")
+                else:
+                    start, end = daily_import_period(conn, target, today)
+                    conditions.append(
+                        "copied_from_request_id IS NULL AND EXISTS (SELECT 1 FROM dingtalk_import_reviews r "
+                        f"WHERE r.logical_request_id = {review_root} AND r.run_day = ? AND r.run_day BETWEEN ? AND ? "
+                        f"AND {application_date_sql('payment_requests')} BETWEEN ? AND MIN(?, r.run_day))"
+                    )
+                    params.extend((dingtalk_auto_import_day, start.isoformat(), end.isoformat(), start.isoformat(), end.isoformat()))
             if dingtalk_review_pending:
                 conditions.append(
                     "(workbench_payment_review(payment_requests.id) OR EXISTS (SELECT 1 FROM dingtalk_import_reviews r "
@@ -9410,6 +9572,10 @@ def validate_external_expense_filter(payload: ExternalExpensePreviewIn) -> tuple
         raise HTTPException(status_code=400, detail="请选择有效的校验结果筛选")
     if payload.page < 1 or payload.page_size < 1 or payload.page_size > 50:
         raise HTTPException(status_code=400, detail="分页参数无效")
+    if payload.source_id.strip():
+        if len(payload.source_types) != 1 or not payload.source_id.strip().isdigit():
+            raise HTTPException(status_code=400, detail="按来源记录查单需要一个有效的来源类型和记录标识")
+        return None, None
     if payload.approval_no.strip():
         return None, None
     if not payload.date_from.strip() or not payload.date_to.strip():
@@ -9686,14 +9852,19 @@ def insert_payment_record_internal(
             "SELECT version FROM payment_requests WHERE id = ?",
             (request_id,),
         ).fetchone()["version"]
+        effective_at = payment_effective_at(normalized_date, recorded_at=timestamp)
         record_request_state(
             conn,
             request_id,
             event_type="payment.create",
             event_key=f"payment:create:{payment_id}:request:{request_version}",
-            effective_at=payment_effective_at(normalized_date, recorded_at=timestamp),
+            effective_at=effective_at,
             actor_id=user_id,
         )
+        if source_type == "dingtalk_workflow" and effective_at < timestamp:
+            # A request created after the transfer already has a later unpaid snapshot.
+            record_request_state(conn, request_id, event_type="dingtalk.payment_booked",
+                                 event_key=f"dingtalk:booked:{payment_id}", effective_at=timestamp, actor_id=user_id)
     return payment_id
 
 

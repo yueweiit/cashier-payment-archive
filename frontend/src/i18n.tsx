@@ -117,8 +117,22 @@ const zhToEs: Record<string, string> = {
   "钉钉导出表": "Exportación de DingTalk",
   "识别": "Reconocer",
   "数据导入与同步": "Importación y sincronización",
+  "运营支出": "Gastos operativos",
+  "采购支出": "Gastos de compras",
+  "月结付款": "Pagos mensuales",
+  "物流费用支出": "Gastos de logística",
   "无法确认公司归组": "No se pudo identificar el grupo de la empresa",
   "等待钉钉中间表完成更新": "En espera de la actualización de los datos de DingTalk",
+  "待下次同步补查的来源": "Fuentes pendientes para la próxima sincronización",
+  "钉钉中间表尚无可用的更新结果": "Aún no hay datos actualizados de DingTalk",
+  "保存自动导入结果时数据库出错": "No se pudo guardar el resultado de la importación automática.",
+  "请在工作台指定一个当前周草稿作为自动导入批次": "Elija un borrador de esta semana como destino de la importación.",
+  "钉钉流程已有全额付款证据，请财务核对补录。": "DingTalk contiene constancia del pago total. Finanzas debe verificar su registro.",
+  "钉钉已确认付款，付款日期或来源标识待核对": "DingTalk confirma el pago. Revise la fecha o el identificador de origen.",
+  "该审批已有自动付款登记记录，请核对此前流水": "Esta aprobación ya tiene un pago registrado automáticamente. Revise el movimiento anterior.",
+  "钉钉已确认付款，当前未启用付款登记": "DingTalk confirma el pago. El registro automático de pagos está desactivado.",
+  "来源已有全额付款证据，当前审批无法确认这笔付款，请核对此前流水": "Consta un pago total anterior que la aprobación actual no permite verificar. Revise el movimiento bancario.",
+  "新增请款未能同时登记已确认的钉钉付款，本次导入已回退": "No se pudo registrar el pago confirmado junto con la solicitud. Se revirtió la importación.",
   "缺少原币应付金额": "Falta el importe en la moneda original",
   "原币应付金额必须大于 0": "El importe en la moneda original debe ser positivo",
   "缺少收款信息": "Faltan los datos del beneficiario",
@@ -134,6 +148,12 @@ const zhToEs: Record<string, string> = {
   "审批状态不允许导入": "El estado de la aprobación impide la importación",
   "审批已拒绝、作废或终止，默认不导入": "La aprobación fue rechazada, anulada o terminada",
   "申请人姓名未解析": "No se pudo identificar al solicitante",
+  "未查到钉钉审批流程，等待核对": "No se encontró el flujo de aprobación en DingTalk.",
+  "钉钉单号对应多个审批流程，请核对": "El número de solicitud corresponde a varias aprobaciones de DingTalk.",
+  "钉钉审批流程身份与请款来源不一致，请核对": "La aprobación de DingTalk no corresponde al origen de esta solicitud.",
+  "钉钉审批已拒绝，请核对": "La aprobación fue rechazada en DingTalk.",
+  "钉钉审批流程状态不允许导入，请核对": "El estado de la aprobación en DingTalk impide la importación.",
+  "钉钉流程记录不完整或审批实例不一致，请核对": "El historial de DingTalk está incompleto o corresponde a otra aprobación.",
   "请由财务核对后在付款记录中手动登记": "Finanzas debe verificar el pago y registrarlo manualmente en el historial de pagos",
   "钉钉审批中的币种无法识别，仅支持 CNY、USD 和 MXN": "No se reconoce la moneda de la aprobación. Se admiten CNY, USD y MXN",
   "审批未填写币种，且无法根据执行地区判断币种": "Falta la moneda y la región de ejecución no permite identificarla",
@@ -370,10 +390,21 @@ const zhToEs: Record<string, string> = {
   "按映射导入": "Importar con el mapeo",
   "自动付款候选": "Candidatos de pago automático",
   "付款待核对": "Pago pendiente de revisión",
+  "钉钉流程自动识别": "Registrado desde DingTalk",
+  "已按钉钉付款评论登记": "Registrado a partir del comentario de pago en DingTalk.",
+  "已按当前待付款金额自动生成付款": "Se registró automáticamente el saldo pendiente.",
+  "评论金额与当前待付款金额不一致": "El importe del comentario no coincide con el saldo pendiente.",
+  "评论金额可能已包含在当前累计已付金额中": "El importe del comentario podría estar incluido en el total pagado.",
+  "评论包含多笔付款金额": "El comentario indica más de un importe pagado.",
+  "评论引用了其他钉钉审批单号": "El comentario menciona otra solicitud de DingTalk.",
   "账面未付余额": "Saldo pendiente en libros",
   "以下为账面金额，核对前暂不计入待付款。": "Estos importes corresponden al libro de pagos. El saldo se excluye de los pagos pendientes hasta que se verifique.",
   "钉钉注明本单款项已付清并附凭证，请核对银行流水": "DingTalk indica que esta solicitud se liquidó e incluye un comprobante. Verifique el movimiento bancario.",
   "钉钉财务已确认付款，请核对银行流水": "Finanzas confirmó el pago en DingTalk. Verifique el movimiento bancario.",
+  "钉钉审批评论确认本笔已付款，请核对银行流水": "El comentario de DingTalk confirma el pago. Verifique el movimiento bancario.",
+  "钉钉已付款，导入时将登记实付": "DingTalk confirma el pago. Al importar se registrará el importe pagado.",
+  "钉钉审批评论注明本单款项已付清，请核对银行流水": "El comentario de DingTalk indica que la solicitud se liquidó. Verifique el movimiento bancario.",
+  "钉钉确认第一期已付，金额与本单一致，请核对该期银行流水": "DingTalk confirma el pago de la primera cuota y su importe coincide con esta solicitud. Verifique el movimiento bancario de esa cuota.",
   "钉钉付款评论附有付款水单，请核对银行流水": "El comentario de pago en DingTalk incluye un comprobante. Verifique el movimiento bancario.",
   "钉钉出纳付款备注与本单金额一致并附凭证，请核对银行流水": "El importe indicado por tesorería en DingTalk coincide con la solicitud e incluye un comprobante. Verifique el movimiento bancario.",
   "钉钉合并付款注明本单款项已付清，请核对合并付款回单": "DingTalk indica que esta solicitud se liquidó en un pago conjunto. Verifique el comprobante del pago conjunto.",
@@ -448,6 +479,20 @@ const zhToEs: Record<string, string> = {
 };
 
 const esToZh = Object.fromEntries(Object.entries(zhToEs).map(([zh, es]) => [es, zh]));
+const compoundMessages = Object.keys(zhToEs).filter((key) => key.includes("、"));
+
+export function importIssueReasons(reason: string): string[] {
+  const reasons: string[] = [];
+  for (const section of reason.split(/[；;]|(?<=。)(?=钉钉)/)) {
+    let rest = section.trim();
+    while (rest) {
+      const message = compoundMessages.find((key) => rest === key || rest.startsWith(key + "、")) || rest.split("、", 1)[0];
+      if (message) reasons.push(message);
+      rest = rest.slice(message.length + 1).trim();
+    }
+  }
+  return reasons;
+}
 
 function translateExact(value: string, language: Language) {
   const trimmed = value.trim();

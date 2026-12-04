@@ -1,15 +1,24 @@
 import { useEffect, useState } from "react";
+import { ChevronRight, RefreshCw } from "lucide-react";
 import { api, isApiError, type Batch, type DingtalkAutoImportSummary, type DingtalkAutoImportIssue, type PaymentRequest } from "./api";
-import { useLanguage } from "./i18n";
+import { importIssueReasons, useLanguage } from "./i18n";
 import { shanghaiIsoDate } from "./dailyPayablesExport";
 import { Modal } from "./Modal";
 
 export type DingtalkImportFilter = "all" | "latest" | "pending";
 
-export function matchesDingtalkImportFilter(row: Partial<PaymentRequest>, filter: DingtalkImportFilter, latestDay?: string | null) {
+export function matchesDingtalkImportFilter(row: Partial<PaymentRequest>, filter: DingtalkImportFilter, summary?: DingtalkAutoImportSummary) {
   if (filter === "pending") return row.dingtalk_review_pending === true;
-  if (filter === "latest") return Boolean(latestDay) && row.dingtalk_auto_import_day === latestDay && !row.copied_from_request_id;
-  return true;
+  if (filter !== "latest") return true;
+  if (!summary?.latest_import_day || row.dingtalk_auto_import_day !== summary.latest_import_day || row.copied_from_request_id) return false;
+  if (!summary.period_start || !summary.period_end) return true;
+  const date = row.raw_extra?.external_source?.application_date;
+  return Boolean(date && summary.period_start <= date && date <= summary.period_end && date <= summary.latest_import_day);
+}
+
+function importRunMessage(message: string, t: ReturnType<typeof useLanguage>["t"]) {
+  const sources = /^(.+)（([^（）]+)）$/.exec(message);
+  return sources ? t(message, `${t(sources[1])} (${sources[2].split("、").map((name) => t(name)).join(", ")})`) : t(message);
 }
 
 export function useDingtalkImportSummary(batchId: number | undefined, refreshToken: number) {
@@ -40,7 +49,7 @@ export function DingtalkAutoImportPanel({ batch, data, filter, onFilter, pending
   filter: DingtalkImportFilter;
   onFilter: (filter: DingtalkImportFilter) => void;
   pendingCount: number;
-  onLookup: (approvalNo: string) => void;
+  onLookup: (issue: DingtalkAutoImportIssue) => void;
   lookupEnabled: boolean;
   onRefresh: () => Promise<void>;
   hasUnsavedChanges: boolean;
@@ -52,6 +61,8 @@ export function DingtalkAutoImportPanel({ batch, data, filter, onFilter, pending
   const [refreshing, setRefreshing] = useState(false);
   const [saveError, setSaveError] = useState("");
   const run = summary?.latest_run;
+  const latestDay = summary?.latest_import_day;
+  const runHasLatestRows = run?.status === "succeeded" && run.imported_count > 0 && run.run_day === latestDay;
   const today = shanghaiIsoDate();
   const canSetTarget = batch.status === "draft" && batch.start_date && batch.end_date && batch.start_date <= today && today <= batch.end_date;
 
@@ -83,47 +94,49 @@ export function DingtalkAutoImportPanel({ batch, data, filter, onFilter, pending
   return <section className="auto-import-panel" aria-label={t("钉钉自动导入", "Importación automática de DingTalk")}>
     <div className="auto-import-heading">
       <strong>{t("钉钉自动导入", "Importación automática de DingTalk")}</strong>
-      {summary && <span>{summary.target_batch_id
+      {summary && summary.target_batch_id !== batch.id && <span>{summary.target_batch_id
         ? t(`目标批次 · ${summary.target_batch_name || summary.target_batch_id}`, `Lote de destino · ${summary.target_batch_name || summary.target_batch_id}`)
         : t("尚未指定目标批次", "Lote de destino sin asignar")}</span>}
       {summary && canSetTarget && summary.target_batch_id !== batch.id &&
         <button type="button" className="text-button" disabled={saving} onClick={setTarget}>{t("设本批次为目标", "Usar este lote como destino")}</button>}
+      {run && <span className="auto-import-run" role="status">
+        <time dateTime={run.finished_at || run.run_day}>{run.finished_at?.replace("T", " ").slice(0, 16) || run.run_day}</time>
+        {run.status === "succeeded" && !runHasLatestRows && <span>{t(`新增 ${run.imported_count} 条`, `${run.imported_count} nuevas`)}</span>}
+        {run.status === "waiting" && !run.message && <span>{t("等待源数据更新", "En espera de los datos de origen")}</span>}
+        {run.status === "failed" && <strong>{t("导入失败", "Falló la importación")}</strong>}
+        {run.message && <span>{importRunMessage(run.message, t)}</span>}
+      </span>}
+      {!error && !summary && <span role="status">{t("加载中", "Cargando")}</span>}
+      {summary?.target_batch_id === batch.id && !run && <span>{t("暂无自动导入记录", "Sin importaciones automáticas")}</span>}
+    </div>
+    <div className="auto-import-filters">
+      {(latestDay || filter === "latest") && <button type="button" className="text-button" aria-pressed={filter === "latest"}
+        title={latestDay ? t(`查看 ${latestDay} 新增的请款`, `Ver las solicitudes incorporadas el ${latestDay}`) : undefined}
+        onClick={() => onFilter(filter === "latest" ? "all" : "latest")}>
+        {runHasLatestRows ? t(`新增 ${run.imported_count} 条`, `${run.imported_count} nuevas`) : t("最近新增", "Últimas incorporaciones")}
+      </button>}
+      {(pendingCount > 0 || filter === "pending") && <button type="button" className="text-button" aria-pressed={filter === "pending"} onClick={() => onFilter(filter === "pending" ? "all" : "pending")}>
+        {t(`待财务核对 ${pendingCount}`, `Pendientes de revisión ${pendingCount}`)}
+      </button>}
+      {summary && summary.open_issue_count > 0 && <button type="button" className="text-button" onClick={() => setIssuesOpen(true)}>
+        {t(`导入异常 ${summary.open_issue_count}`, `Incidencias ${summary.open_issue_count}`)}
+      </button>}
       <button type="button" className="text-button" disabled={refreshing || hasUnsavedChanges} onClick={refresh}
-        title={hasUnsavedChanges ? t("请先保存或放弃未保存修改", "Guarde o descarte los cambios antes de actualizar.") : undefined}>
-        {refreshing ? t("刷新中", "Actualizando") : t("刷新", "Actualizar")}
+        aria-label={refreshing ? t("刷新中", "Actualizando") : t("刷新", "Actualizar")}
+        title={hasUnsavedChanges ? t("请先保存或放弃未保存修改", "Guarde o descarte los cambios antes de actualizar.") : t("刷新", "Actualizar")}>
+        <RefreshCw size={15} aria-hidden="true" className={refreshing ? "sync-progress-spinner" : undefined} />
       </button>
     </div>
     {saveError && <p role="alert" className="error-text">{saveError}</p>}
-    {error ? <div role="alert">{error} <button type="button" className="text-button" onClick={reload}>{t("重试", "Reintentar")}</button></div> : !summary ? <span role="status">{t("加载中", "Cargando")}</span> : <>
-      <div className="auto-import-run" role="status">
-        {run ? <>
-          <span>{run.finished_at?.replace("T", " ").slice(0, 16) || run.run_day}</span>
-          {run.status === "succeeded"
-            ? <span>{t(`新增 ${run.imported_count} 条 · 异常 ${run.issue_count} 条`, `${run.imported_count} nuevas · ${run.issue_count} incidencias`)}</span>
-            : <strong>{run.status === "waiting" ? (run.message ? t(run.message) : t("等待源数据更新", "En espera de los datos de origen")) : t("自动导入失败", "Falló la importación automática")}</strong>}
-          {run.status !== "waiting" && run.message && <span>{t(run.message)}</span>}
-        </> : t("暂无自动导入记录", "Todavía no hay ejecuciones automáticas")}
-      </div>
-      <div className="auto-import-filters">
-        <button type="button" className="ghost-button" aria-pressed={filter === "latest"} disabled={!summary.latest_import_day}
-          onClick={() => onFilter(filter === "latest" ? "all" : "latest")}>
-          {t("最近一批新增", "Últimas incorporaciones")}{summary.latest_import_day && <small>{summary.latest_import_day}</small>}
-        </button>
-        <button type="button" className="ghost-button" aria-pressed={filter === "pending"} onClick={() => onFilter(filter === "pending" ? "all" : "pending")}>
-          {t("待财务核对", "Pendientes de revisión financiera")} <b>{pendingCount}</b>
-        </button>
-        <button type="button" className="text-button" onClick={() => setIssuesOpen(true)}>
-          {t("待处理异常", "Incidencias abiertas")} ({summary.open_issue_count})
-        </button>
-      </div>
-    </>}
-    {issuesOpen && <ImportIssues onClose={() => setIssuesOpen(false)} onLookup={(no) => { setIssuesOpen(false); onLookup(no); }} lookupEnabled={lookupEnabled} />}
+    {error && <div role="alert">{error} <button type="button" className="text-button" onClick={reload}>{t("重试", "Reintentar")}</button></div>}
+    {issuesOpen && <ImportIssues batchId={batch.id} onClose={() => setIssuesOpen(false)} onLookup={(issue) => { setIssuesOpen(false); onLookup(issue); }} lookupEnabled={lookupEnabled} />}
   </section>;
 }
 
-function ImportIssues({ onClose, onLookup, lookupEnabled }: {
+function ImportIssues({ batchId, onClose, onLookup, lookupEnabled }: {
+  batchId: number;
   onClose: () => void;
-  onLookup: (approvalNo: string) => void;
+  onLookup: (issue: DingtalkAutoImportIssue) => void;
   lookupEnabled: boolean;
 }) {
   const { t } = useLanguage();
@@ -133,37 +146,38 @@ function ImportIssues({ onClose, onLookup, lookupEnabled }: {
   useEffect(() => {
     const controller = new AbortController();
     setError("");
-    api.dingtalkImportIssues(controller.signal)
+    api.dingtalkImportIssues(batchId, controller.signal)
       .then((value) => { if (!controller.signal.aborted) setIssues(value.issues); })
       .catch((err) => { if (!controller.signal.aborted) setError(err.message); });
     return () => controller.abort();
-  }, [revision]);
+  }, [batchId, revision]);
   const sources: Record<DingtalkAutoImportIssue["source_type"], string> = {
-    operation: t("运营支出", "Gastos operativos"), purchase: t("采购支出", "Gastos de compras"),
-    monthly: t("月结付款", "Pagos mensuales"), logistics: t("物流费用支出", "Gastos de logística"),
+    operation: "运营支出", purchase: "采购支出", monthly: "月结付款", logistics: "物流费用支出",
   };
-  return <Modal title={t("自动导入待处理异常", "Incidencias de importación automática")} onClose={onClose}>
+  return <Modal title={t("导入异常", "Incidencias de importación")} onClose={onClose}>
     {error ? <p role="alert" className="error-text">{error} <button type="button" className="text-button" onClick={() => setRevision((v) => v + 1)}>{t("重试", "Reintentar")}</button></p>
       : issues === null ? <p role="status">{t("加载中", "Cargando")}</p>
       : !issues.length ? <p>{t("没有待处理的异常", "No hay incidencias abiertas")}</p>
       : <ul className="auto-import-issues">{issues.map((item) => <li key={`${item.source_type}:${item.source_id}`}>
-        <strong>{item.approval_no || item.source_id}</strong>
-        <small>{sources[item.source_type] || item.source_type} · {item.application_date || item.first_seen_day}</small>
-        <span>{item.reason.split(/[；;]/).map((part) => t(part.trim())).join(" · ")}</span>
-        {item.approval_no && lookupEnabled && <button type="button" className="text-button" onClick={() => onLookup(item.approval_no!)}>
-          {t("在本批次查单", "Buscar en este lote")}
-        </button>}
+        <div>
+          <button type="button" className="text-button" disabled={!lookupEnabled} onClick={() => onLookup(item)}
+            aria-label={t(`查看来源单 ${item.approval_no || item.source_id}`, `Ver solicitud de origen ${item.approval_no || item.source_id}`)}>
+            {item.approval_no || item.source_id}<ChevronRight size={14} aria-hidden="true" />
+          </button>
+          <small>{t(sources[item.source_type] || item.source_type)} · {item.application_date || item.first_seen_day}</small>
+        </div>
+        <span>{importIssueReasons(item.reason).map((part) => t(part)).join(" · ")}</span>
       </li>)}</ul>}
   </Modal>;
 }
 
-export function DingtalkPaymentReviewReason({ reason }: { reason: string }) {
+function DingtalkPaymentReviewReason({ reason }: { reason: string }) {
   const { t } = useLanguage();
   const outsidePeriod = /^申请日期 (\d{4}-\d{2}-\d{2}) 不在原自动导入批次内，请核对是否仍需付款$/.exec(reason);
   const text = outsidePeriod
     ? t(reason, `La fecha de solicitud (${outsidePeriod[1]}) queda fuera del lote original de importación. Compruebe si el saldo sigue pendiente.`)
     : t(reason);
-  return <span className="payment-review-reason" title={text}>{text}</span>;
+  return <span className="payment-review-reason">{text}</span>;
 }
 
 export function DingtalkReviewControl({ batch, record, onReviewChanged }: {
@@ -180,6 +194,10 @@ export function DingtalkReviewControl({ batch, record, onReviewChanged }: {
   async function review() {
     const key = holdReason ? record.dingtalk_payment_review_key || undefined : undefined;
     if (!onReviewChanged || (holdReason && !key)) return;
+    if (holdReason && !window.confirm(t(
+      `恢复后，${record.dingding_id || `#${id}`} 的未付余额将重新计入待付款。确认这笔余额仍需支付？`,
+      `El saldo de ${record.dingding_id || `#${id}`} volverá a incluirse en los pagos pendientes. ¿Confirma que aún se adeuda?`,
+    ))) return;
     setSaving(true);
     setError("");
     try {
@@ -203,13 +221,10 @@ export function DingtalkReviewControl({ batch, record, onReviewChanged }: {
     <strong role="status">{holdReason ? t("付款待核对")
       : record.dingtalk_reviewed_at ? t(`已核对 · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`, `Revisada · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`)
       : t("待核对", "Pendiente de revisión")}</strong>
-    {holdReason && <div className="payment-review-instructions">
-      <DingtalkPaymentReviewReason reason={holdReason} />
-      <span>{t("请核对流水，已支付的金额请在付款明细登记。", "Revise el movimiento bancario y registre el importe pagado en el detalle de pagos.")}</span>
-    </div>}
+    {holdReason && <DingtalkPaymentReviewReason reason={holdReason} />}
     {onReviewChanged && batch.status === "draft" && record.dingtalk_review_pending && <button type="button" className="ghost-button" disabled={saving || Boolean(holdReason && !record.dingtalk_payment_review_key)} onClick={review}>
       {saving ? t("保存中", "Guardando") : holdReason
-        ? t("确认余额仍应付，恢复待付款", "Confirmar que se adeuda el saldo y reactivar el pago pendiente")
+        ? t("恢复待付款", "Reactivar pago pendiente")
         : t("标为已核对", "Marcar como revisada")}
     </button>}
     {error && <span role="alert" className="error-text">{error}</span>}

@@ -570,7 +570,7 @@ def test_automatic_dingtalk_payment_skips_claimed_roots_but_keeps_approval_cache
                       bank_name='钉钉新银行', invoice_status='否')
     monkeypatch.setenv('DINGTALK_AUTO_PAYMENT_MODE', 'apply')
     monkeypatch.setattr(main, 'fetch_external_expense_metadata', lambda approval_nos: source_metadata)
-    monkeypatch.setattr(main, 'fetch_dingtalk_workflows', lambda approval_nos: [
+    monkeypatch.setattr(main, 'fetch_dingtalk_workflows', lambda approval_nos, **kwargs: [
         {'approval_no': source['approval_no'], 'process_instance_id': source['process_instance_id'],
          'status': 'COMPLETED', 'result': 'agree', 'events': [
              {'event_key': 'new-paid-' + source['record_id'], 'process_instance_id': source['process_instance_id'],

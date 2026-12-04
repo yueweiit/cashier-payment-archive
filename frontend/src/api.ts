@@ -399,6 +399,8 @@ export type ExternalExpenseSourceType = "operation" | "purchase" | "monthly" | "
 export type DingtalkAutoImportSummary = {
   target_batch_id: number | null;
   target_batch_name?: string | null;
+  period_start: string | null;
+  period_end: string | null;
   latest_run: {
     run_day: string;
     finished_at: string | null;
@@ -481,6 +483,7 @@ export type ExternalExpensePreviewFilter = {
   date_from: string;
   date_to: string;
   source_types: ExternalExpenseSourceType[];
+  source_id?: string;
   approval_no: string;
   applicant_ids: string[];
   result_filter: ExternalExpenseResultFilter;
@@ -1059,8 +1062,8 @@ export const api = {
     request<DingtalkAutoImportSummary>(`/api/batches/${batchId}/dingtalk-auto-import`, { signal }),
   setDingtalkImportTarget: (batchId: number) =>
     request<DingtalkAutoImportSummary>(`/api/batches/${batchId}/dingtalk-auto-import/target`, { method: "PUT" }),
-  dingtalkImportIssues: (signal?: AbortSignal) =>
-    request<{ issues: DingtalkAutoImportIssue[] }>("/api/dingtalk-auto-import/issues", { signal }),
+  dingtalkImportIssues: (batchId: number, signal?: AbortSignal) =>
+    request<{ issues: DingtalkAutoImportIssue[] }>(`/api/dingtalk-auto-import/issues?batch_id=${batchId}`, { signal }),
   reviewDingtalkRequest: (batchId: number, requestId: number, paymentReviewKey?: string) => {
     const query = paymentReviewKey ? "?" + new URLSearchParams({ payment_review_key: paymentReviewKey }) : "";
     return request<{ reviewed_at: string }>(`/api/batches/${batchId}/requests/${requestId}/dingtalk-review${query}`, { method: "POST" });

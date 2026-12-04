@@ -51,6 +51,7 @@ import {
   ForeignAmountCorrectionPreview,
   HistoricalCurrencyRestorePreview,
   MexicoCompanySheet,
+  type DingtalkAutoImportIssue,
   DingtalkWorkflow,
   EmployeeDepartmentImportResult,
   ExternalExpenseImportResult,
@@ -77,8 +78,8 @@ import {
 } from "./api";
 import { Login } from "./Login";
 import { Modal } from "./Modal";
-import { DingtalkAutoImportPanel, DingtalkPaymentReviewReason, DingtalkReviewControl, matchesDingtalkImportFilter, useDingtalkImportSummary, type DingtalkImportFilter } from "./DingTalkAutoImport";
-import { currentLanguage, LanguageProvider, useLanguage } from "./i18n";
+import { DingtalkAutoImportPanel, DingtalkReviewControl, matchesDingtalkImportFilter, useDingtalkImportSummary, type DingtalkImportFilter } from "./DingTalkAutoImport";
+import { currentLanguage, importIssueReasons, LanguageProvider, useLanguage } from "./i18n";
 import { buildDirtyGridPayload, sameSheetOrder } from "./gridSave";
 import { canDirectlyEditGridField, isErpLockedRequestField, normalizeCellValue, parseClipboardTable } from "./gridClipboard";
 import { AppNavigation, type AppTab, type AppWorkspace } from "./AppNavigation";
@@ -1184,7 +1185,7 @@ function TopbarImportActions({
   const [mappingGroupOptions, setMappingGroupOptions] = useState<string[]>([]);
   const [mappingGroup, setMappingGroup] = useState("");
   const [mappingError, setMappingError] = useState("");
-  const [lookupApprovalNo, setLookupApprovalNo] = useState<string | null>(null);
+  const [importLookup, setImportLookup] = useState<DingtalkAutoImportIssue | "manual" | null>(null);
   const [mergePreview, setMergePreview] = useState<WeeklyMergePreview | null>(null);
   const [importToolsOpen, setImportToolsOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<"weekly" | "weekly-merge" | "dingtalk" | "employee-departments" | "rollback" | null>(null);
@@ -1464,7 +1465,7 @@ function TopbarImportActions({
             <button
               className="ghost-button compact-import-button"
               type="button"
-              onClick={() => setLookupApprovalNo("")}
+              onClick={() => setImportLookup("manual")}
               disabled={!selectedBatch || selectedBatch.status !== "draft" || hasUnsavedChanges || busyAction !== null}
               title={hasUnsavedChanges ? "请先保存或放弃未保存修改" : selectedBatch?.status === "archived" ? "只能向草稿批次导入" : "查找并导入钉钉请款"}
             >
@@ -1634,12 +1635,13 @@ function TopbarImportActions({
           await reloadBatches();
           if (!hasUnsavedChangesRef.current) onImported();
         }}
-        onLookup={setLookupApprovalNo} lookupEnabled={selectedBatch.status === "draft" && !hasUnsavedChanges && busyAction === null} />}
-      {lookupApprovalNo !== null && selectedBatch && (
+        onLookup={setImportLookup} lookupEnabled={selectedBatch.status === "draft" && !hasUnsavedChanges && busyAction === null} />}
+      {importLookup && selectedBatch && (
         <ExternalExpenseImportDialog
+          key={`source-preview-${selectedBatch.id}`}
           batch={selectedBatch}
-          initialApprovalNo={lookupApprovalNo}
-          onClose={() => setLookupApprovalNo(null)}
+          issue={importLookup === "manual" ? undefined : importLookup}
+          onClose={() => setImportLookup(null)}
           onImported={async () => {
             await reloadBatches();
             onImported();
@@ -1931,22 +1933,23 @@ function WeeklyMergeDialog({
 
 function ExternalExpenseImportDialog({
   batch,
-  initialApprovalNo,
+  issue,
   onClose,
   onImported,
   setMessage,
 }: {
   batch: Batch;
-  initialApprovalNo: string;
+  issue?: DingtalkAutoImportIssue;
   onClose: () => void;
   onImported: () => Promise<void>;
   setMessage: (message: string) => void;
 }) {
+  const { t } = useLanguage();
   const defaultDates = externalImportDefaultDates(batch);
-  const [dateFrom, setDateFrom] = useState(defaultDates.dateFrom);
-  const [dateTo, setDateTo] = useState(defaultDates.dateTo);
-  const [sourceTypes, setSourceTypes] = useState<ExternalExpenseSourceType[]>(["operation", "purchase", "monthly", "logistics"]);
-  const [approvalNo, setApprovalNo] = useState(initialApprovalNo);
+  const [dateFrom, setDateFrom] = useState(issue?.application_date || defaultDates.dateFrom);
+  const [dateTo, setDateTo] = useState(issue?.application_date || defaultDates.dateTo);
+  const [sourceTypes, setSourceTypes] = useState<ExternalExpenseSourceType[]>(issue ? [issue.source_type] : ["operation", "purchase", "monthly", "logistics"]);
+  const [approvalNo, setApprovalNo] = useState(issue?.approval_no || "");
   const [applicantIds, setApplicantIds] = useState<string[]>([]);
   const [applicantQuery, setApplicantQuery] = useState("");
   const [preview, setPreview] = useState<ExternalExpensePreview | null>(null);
@@ -1972,7 +1975,7 @@ function ExternalExpenseImportDialog({
 
   function validateFilters() {
     if (!sourceTypes.length) return "请至少选择一个支出来源";
-    if (approvalNo.trim()) return "";
+    if (issue || approvalNo.trim()) return "";
     if (!dateFrom || !dateTo) return "请选择申请开始和结束日期";
     const start = new Date(`${dateFrom}T00:00:00`);
     const end = new Date(`${dateTo}T00:00:00`);
@@ -2005,9 +2008,10 @@ function ExternalExpenseImportDialog({
         date_from: dateFrom,
         date_to: dateTo,
         source_types: sourceTypes,
+        ...(issue && { source_id: issue.source_id }),
         approval_no: approvalNo.trim(),
         applicant_ids: applicantIds,
-        result_filter: resetSelection ? (approvalNo.trim() ? "matched" : "importable") : resultFilter,
+        result_filter: resetSelection ? (issue || approvalNo.trim() ? "matched" : "importable") : resultFilter,
         page: 1,
         page_size: 50,
       };
@@ -2064,7 +2068,7 @@ function ExternalExpenseImportDialog({
   }
 
   async function importSelected() {
-    if (busy || !selectedKeys.size || selectedKeys.size > 200) return;
+    if (busy || !selection.size || selection.size > 200) return;
     if (importPlan.unavailableKeys.length) {
       setError("已选记录已变化，请重新查询后选择");
       return;
@@ -2073,6 +2077,10 @@ function ExternalExpenseImportDialog({
       setError(`请先为 ${importPlan.missingKeys.length} 条已选记录选择导入归组`);
       return;
     }
+    if (issue && !window.confirm(t(
+      `将把来源单 ${sourceRef} 导入「${batch.name}」。钉钉若已确认付款，将同时登记实付金额。确认导入？`,
+      `La solicitud ${sourceRef} se añadirá al lote «${batch.name}». Si DingTalk confirma el pago, también se registrará el importe pagado. ¿Confirma la importación?`,
+    ))) return;
     setImporting(true);
     setError("");
     setResult(null);
@@ -2083,6 +2091,11 @@ function ExternalExpenseImportDialog({
       setGroupAssignments({});
       setBulkGroup("");
       await onImported();
+      if (issue && response.imported_rows > 0) {
+        setMessage(t(`已将 ${sourceRef} 导入「${batch.name}」`, `Solicitud ${sourceRef} importada a «${batch.name}».`));
+        onClose();
+        return;
+      }
       await queryPreview(false);
       const summaryMessage = `中间表导入完成：新增 ${response.imported_rows} 条，重复 ${response.duplicate_rows} 条，无效 ${response.invalid_rows} 条`;
       setMessage(summaryMessage);
@@ -2098,8 +2111,11 @@ function ExternalExpenseImportDialog({
     return option.name.toLowerCase().includes(query) || String(option.department || "").toLowerCase().includes(query);
   });
   const allPreviewRows = preview?.all_rows || preview?.rows || [];
+  const source = issue && allPreviewRows.find((row) => rowKey(row) === rowKey(issue));
+  const sourceRef = source ? source.approval_no || source.source_id : issue?.approval_no || issue?.source_id;
+  const selection = issue ? new Set(source?.importable ? [rowKey(source)] : []) : selectedKeys;
   const groupOptions = preview?.workbench_sheet_options || [];
-  const importPlan = externalExpenseImportPlan(allPreviewRows, selectedKeys, groupAssignments, groupOptions);
+  const importPlan = externalExpenseImportPlan(allPreviewRows, selection, groupAssignments, groupOptions);
   const selectedNeedsGroupCount = allPreviewRows.filter((row) => row.importable && row.needs_workbench_sheet && selectedKeys.has(rowKey(row))).length;
   const filteredPreviewRows = allPreviewRows.filter((row) => {
     if (resultFilter === "importable") return row.importable;
@@ -2125,9 +2141,24 @@ function ExternalExpenseImportDialog({
     { value: "invalid", label: "不可导入", count: preview.summary.invalid },
   ] : [];
 
+  function groupField(row: ExternalExpensePreviewRow) {
+    if (!row.needs_workbench_sheet) return row.workbench_sheet && <small>{t("导入归组", "Grupo de destino")} · {row.workbench_sheet}</small>;
+    return <label>
+      <small>{t("导入归组", "Grupo de destino")}</small>
+      <select aria-label={t(`导入归组 ${row.approval_no || row.source_id}`, `Grupo de destino ${row.approval_no || row.source_id}`)}
+        value={groupAssignments[rowKey(row)] || ""} disabled={busy || !row.importable || !groupOptions.length}
+        onChange={(event) => assignRowGroup(row, event.target.value)}>
+        <option value="">{t("请选择现有分组", "Seleccione un grupo existente")}</option>
+        {groupOptions.map((group) => <option key={group} value={group}>{group}</option>)}
+      </select>
+      {!groupOptions.length && <small>{t("请重新查询获取可选分组", "Actualice la consulta para cargar los grupos")}</small>}
+    </label>;
+  }
+
   return (
-    <Modal title="钉钉流程同步" onClose={() => { if (!importing) onClose(); }} className="external-expense-modal">
-      <form className="external-expense-filters" onSubmit={(event) => { event.preventDefault(); void queryPreview(true); }}>
+    <Modal title={issue ? t(`钉钉来源单 ${sourceRef}`, `Solicitud de DingTalk ${sourceRef}`) : t("钉钉流程同步")}
+      onClose={onClose} closeDisabled={importing} className={issue ? "external-issue-modal" : "external-expense-modal"}>
+      {!issue && <form className="external-expense-filters" onSubmit={(event) => { event.preventDefault(); void queryPreview(true); }}>
         <div className="external-source-selector">
           <span>支出来源</span>
           <label><input type="checkbox" disabled={busy} checked={sourceTypes.includes("operation")} onChange={() => toggleSource("operation")} />运营支出</label>
@@ -2157,7 +2188,7 @@ function ExternalExpenseImportDialog({
         <button className="primary-button external-query-button" type="submit" disabled={loading || importing}>
           <Search size={16} />{loading ? "查询中" : "查询"}
         </button>
-      </form>
+      </form>}
 
       {applicantIds.length > 0 && (
         <div className="external-selected-applicants">
@@ -2167,13 +2198,28 @@ function ExternalExpenseImportDialog({
           })}
         </div>
       )}
-      {error && <p className="error-text external-import-error">{error}</p>}
+      {issue && loading && <p role="status">{t("加载中", "Cargando")}</p>}
+      {error && <p role="alert" className="error-text external-import-error">{error} {issue && <button type="button" className="text-button" disabled={busy} onClick={() => void queryPreview(true)}>{t("重试", "Reintentar")}</button>}</p>}
       {result && (
         <div className="external-import-result">
-          已导入 <strong>{result.imported_rows}</strong> 条，跳过重复 <strong>{result.duplicate_rows}</strong> 条，无效 <strong>{result.invalid_rows}</strong> 条，含警告 <strong>{result.warnings}</strong> 条。
+          {t(`已导入 ${result.imported_rows} 条，重复 ${result.duplicate_rows} 条，无效 ${result.invalid_rows} 条，含警告 ${result.warnings} 条。`,
+            `Importadas: ${result.imported_rows}. Duplicadas: ${result.duplicate_rows}. No válidas: ${result.invalid_rows}. Con advertencias: ${result.warnings}.`)}
         </div>
       )}
-      {preview && (
+      {issue && preview && (source ? <div className="external-issue-source">
+        <div className="external-issue-title">
+          <strong>{source.summary || t("无摘要", "Sin descripción")}</strong>
+          {source.amount != null && <strong>{formatMoney(source.amount, source.currency)}</strong>}
+        </div>
+        <small>{t(source.source_label)}{source.application_date && ` · ${source.application_date}`}</small>
+        <dl>
+          {source.applicant && <div><dt>{t("申请人")}</dt><dd>{source.applicant}</dd></div>}
+          {source.beneficiary && <div><dt>{t("收款信息", "Beneficiario")}</dt><dd>{source.beneficiary}</dd></div>}
+        </dl>
+        {(source.importable || source.workbench_sheet) && groupField(source)}
+        <ExternalExpenseValidation row={source} issueReason={issue.reason} />
+      </div> : <p>{t("未找到这条来源记录", "No se encontró este registro de origen.")}</p>)}
+      {!issue && preview && (
         <>
           <div className="external-preview-summary">
             {resultFilterOptions.map((option) => (
@@ -2211,16 +2257,7 @@ function ExternalExpenseImportDialog({
                     <td title={row.applicant_id ? `钉钉用户 ID：${row.applicant_id}` : undefined}>
                       <strong>{row.applicant || "—"}</strong>
                       <small>{row.original_applicant_department || row.applicant_department || ""}</small>
-                      {row.needs_workbench_sheet ? (
-                        <label>
-                          <small>导入归组</small>
-                          <select aria-label={`导入归组 ${row.approval_no}`} value={groupAssignments[rowKey(row)] || ""} disabled={busy || !row.importable || !groupOptions.length} onChange={(event) => assignRowGroup(row, event.target.value)}>
-                            <option value="">请选择现有分组</option>
-                            {groupOptions.map((group) => <option key={group} value={group}>{group}</option>)}
-                          </select>
-                          {!groupOptions.length && <small>请重新查询获取可选分组</small>}
-                        </label>
-                      ) : row.workbench_sheet && <small>导入归组：{row.workbench_sheet}</small>}
+                      {groupField(row)}
                     </td>
                     <td><ExternalApprovalBadge status={row.approval_status} result={row.approval_result} /></td>
                     <td className="external-summary-cell" title={row.summary}>{row.summary || "—"}</td>
@@ -2252,22 +2289,24 @@ function ExternalExpenseImportDialog({
           <button className="ghost-button" type="button" disabled={busy || !bulkGroup} onClick={assignSelectedGroups}>应用到所选 {selectedNeedsGroupCount} 条需归组记录</button>
         </div>
       )}
-      <div className="external-import-actions">
-        <span>{selectedKeys.size > 200 ? "单次最多选择 200 条" : `已选择 ${selectedKeys.size} 条`}{importPlan.missingKeys.length > 0 && `，其中 ${importPlan.missingKeys.length} 条需选择导入归组`}{importPlan.unavailableKeys.length > 0 && "，已选记录已变化，请重新查询"}</span>
-        <button className="primary-button" type="button" onClick={importSelected} disabled={busy || selectedKeys.size === 0 || selectedKeys.size > 200 || importPlan.missingKeys.length > 0 || importPlan.unavailableKeys.length > 0}>
-          <Download size={16} />{importing ? "导入中" : `导入选中 ${selectedKeys.size} 条`}
+      {(!issue || source?.importable) && <div className="external-import-actions">
+        {!issue && <span>{selectedKeys.size > 200 ? "单次最多选择 200 条" : `已选择 ${selectedKeys.size} 条`}{importPlan.missingKeys.length > 0 && `，其中 ${importPlan.missingKeys.length} 条需选择导入归组`}{importPlan.unavailableKeys.length > 0 && "，已选记录已变化，请重新查询"}</span>}
+        <button className="primary-button" type="button" onClick={importSelected} disabled={busy || selection.size === 0 || selection.size > 200 || importPlan.missingKeys.length > 0 || importPlan.unavailableKeys.length > 0}>
+          <Download size={16} />{importing ? t("导入中") : issue ? t("导入本批次", "Importar a este lote") : `导入选中 ${selectedKeys.size} 条`}
         </button>
-      </div>
+      </div>}
     </Modal>
   );
 }
 
-function ExternalExpenseValidation({ row }: { row: ExternalExpensePreviewRow }) {
+function ExternalExpenseValidation({ row, issueReason }: { row: ExternalExpensePreviewRow; issueReason?: string }) {
   const { t } = useLanguage();
   if (row.duplicate) return <span className="external-validation duplicate">{t("已存在", "Ya existe")} · {row.duplicate.batch_name} · {row.duplicate.workbench_sheet || row.duplicate.source_sheet || t("未分 Sheet", "Sin Sheet")}</span>;
-  if (row.errors.length) return <span className="external-validation invalid">{row.errors.join("；")}</span>;
-  if (row.warnings.length) return <span className="external-validation warning"><AlertTriangle size={13} />{row.warnings.join("；")}</span>;
-  return <span className="external-validation ready">可导入</span>;
+  if (row.errors.length) return <span className="external-validation invalid">{row.errors.map((message) => t(message)).join(" · ")}</span>;
+  const reasons = issueReason ? importIssueReasons(issueReason).filter((message) => message !== "无法确认公司归组") : [];
+  const warnings = [...new Set([...row.warnings, ...reasons])];
+  if (warnings.length) return <span className="external-validation warning"><AlertTriangle size={13} />{warnings.map((message) => t(message)).join(" · ")}</span>;
+  return issueReason ? null : <span className="external-validation ready">可导入</span>;
 }
 
 function Workspace({
@@ -2410,7 +2449,7 @@ function Workspace({
     [gridRows, sheetOrder, deletedSheetNames],
   );
   const visibleRows = useMemo(() => gridRows.filter((row) => rowMatchesFilters(row, filters, activeSheet)
-    && matchesDingtalkImportFilter(row, autoFilter, latestImportDay)), [gridRows, filters, activeSheet, autoFilter, latestImportDay]);
+    && matchesDingtalkImportFilter(row, autoFilter, importSummary.summary)), [gridRows, filters, activeSheet, autoFilter, importSummary.summary]);
   const visibleGridColumns = useMemo(() => {
     const byKey = new Map(gridColumns.map((column) => [String(column.key), column]));
     const hidden = new Set(gridPreference.hidden);
@@ -4397,6 +4436,24 @@ function HistoricalCurrencyRestoreDialog({ batch, onClose, onApplied }: { batch:
   );
 }
 
+const paymentStatusStyles: Record<string, string> = {
+  "已付款": "paid", "部分付款": "partial", "付款待核对": "review", "拒绝付款": "refused",
+};
+
+function RequestPaymentButton({ row, onOpen }: {
+  row: GridRow;
+  onOpen: (request: PaymentRequest, tab: RequestEditorTab) => void;
+}) {
+  const { t } = useLanguage();
+  const status = requestPaymentStatus(row);
+  return <button type="button" className={`payment-detail-chip ${paymentStatusStyles[status] || ""}`.trim()} disabled={!row.id}
+    title={row.erp_payment_owner === "deeplinkerp" ? t("付款由 ERP 管理", "Pago gestionado en el ERP") : undefined}
+    onClick={(event) => {
+      event.stopPropagation();
+      if (row.id) onOpen(row as PaymentRequest, "payments");
+    }}>{t(status)}</button>;
+}
+
 function MobileRequestCardList({
   rows,
   user,
@@ -4462,14 +4519,13 @@ function MobileRequestCardList({
         return (
           <article className="mobile-request-card" key={row.__localId}>
             <header className="mobile-request-card-head">
-              <StatusPill value={requestPaymentStatus(row)} />
-              {source ? <ExternalApprovalBadge source={source} snapshot /> : <span className="external-status-empty">—</span>}
+              <RequestPaymentButton row={row} onOpen={onOpen} />
+              {source && <ExternalApprovalBadge source={source} snapshot />}
             </header>
             <div className="mobile-request-card-title">
               <strong>{row.summary || labels.unsaved}</strong>
               {row.dingding_id && <small className="mono">{row.dingding_id}</small>}
             </div>
-            {row.dingtalk_payment_review_reason && <DingtalkPaymentReviewReason reason={row.dingtalk_payment_review_reason} />}
             <dl className="mobile-request-context">
               <div><dt>{labels.applicant}</dt><dd>{applicant}</dd></div>
               <div><dt>{labels.businessUnit}</dt><dd>{row.business_unit || "—"}</dd></div>
@@ -4487,8 +4543,8 @@ function MobileRequestCardList({
             </dl>
             <footer className="mobile-request-card-actions">
               <div className="mobile-request-counts">
-                <span>{labels.payments} {Number(row.payment_count || 0)}</span>
-                <span>{labels.attachments} {attachmentCount}</span>
+                {Number(row.payment_count) > 0 && <span>{labels.payments} {row.payment_count}</span>}
+                {attachmentCount > 0 && <span>{labels.attachments} {attachmentCount}</span>}
               </div>
               {row.id && (
                 <button
@@ -4548,7 +4604,6 @@ function EditablePaymentGrid({
   columns: GridColumn[];
   attachmentCounts: Record<number, number>;
 }) {
-  const { t } = useLanguage();
   const [activeCell, setActiveCell] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
   const topScrollbarRef = useRef<HTMLDivElement | null>(null);
@@ -4744,20 +4799,7 @@ function EditablePaymentGrid({
                   {row.id && <input type="checkbox" checked={selectedRows.includes(row.id)} disabled={row.erp_payment_owner === "deeplinkerp"} onChange={() => toggle(row.id!)} />}
                 </td>
                 <td className="payment-detail-col fixed-grid-column">
-                  <button
-                    className={`payment-detail-chip${requestIsPaymentRefused(row) ? " refused" : row.dingtalk_payment_review_reason ? " review" : Number(row.payment_count || 0) > 0 ? " has-payments" : ""}`}
-                    type="button"
-                    disabled={!row.id}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (row.id) onEdit(row as PaymentRequest, "payments");
-                    }}
-                  >
-                    {requestIsPaymentRefused(row) ? (headerLanguage === "es" ? "Pago rechazado" : "拒绝付款") : row.dingtalk_payment_review_reason ? t("付款待核对") : row.erp_payment_owner === "deeplinkerp" ? (headerLanguage === "es" ? "Pago en ERP" : "付款由ERP管理") : Number(row.payment_count || 0) > 0
-                      ? (headerLanguage === "es" ? `${Number(row.payment_count || 0)} pago(s)` : `付款 ${Number(row.payment_count || 0)} 笔`)
-                      : (headerLanguage === "es" ? "No pagado" : "未付款")}
-                  </button>
-                  {row.dingtalk_payment_review_reason && <DingtalkPaymentReviewReason reason={row.dingtalk_payment_review_reason} />}
+                  <RequestPaymentButton row={row} onOpen={onEdit} />
                 </td>
 	                {columns.map((column, colIndex) => {
 	                  const dirty = dirtyCells.has(`${row.__localId}:${column.key}`);
@@ -4914,7 +4956,7 @@ function RequestEditor({
   canEditField: (field: keyof PaymentRequest) => boolean;
   onCurrencyChange: (request: Partial<PaymentRequest>, target: string) => void;
 }) {
-  const { language } = useLanguage();
+  const { language, t } = useLanguage();
   const [form, setForm] = useState<Partial<PaymentRequest>>(request);
   const [activeTab, setActiveTab] = useState<RequestEditorTab>(initialTab);
   const [attachments, setAttachments] = useState<AttachmentLink[]>([]);
@@ -5394,12 +5436,12 @@ function RequestEditor({
                               <div>
                                 <strong>
                                   {paymentApplied
-                                    ? `已生成付款 ${formatMoney(Number(event.payment_amount || 0))}`
+                                    ? <>{t("已登记付款", "Pago registrado")}{event.payment_amount != null && ` ${formatMoney(event.payment_amount, request.currency)}`}</>
                                     : needsReview
                                       ? "付款待核对"
                                       : "自动付款候选"}
                                 </strong>
-                                <span>{event.classification_reason}</span>
+                                {event.classification_reason && <span>{t(event.classification_reason)}</span>}
                               </div>
                               {needsReview && (
                                 <button className="ghost-button" type="button" onClick={() => setActiveTab("payments")}>

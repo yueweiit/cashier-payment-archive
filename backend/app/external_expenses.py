@@ -1782,6 +1782,14 @@ def parse_dingtalk_workflow_instance(
         current_activity_ids,
         user_names,
     )
+    if "payment_clock_tasks" in instance:
+        # Keep legacy event keys stable. Some DingTalk templates label local wall times as UTC.
+        clocks = _oa_operation_times({"create_time": instance.get("create_time"), "raw_payload": {
+            "createTime": instance.get("raw_create_time"), "operationRecords": operations,
+        }}, instance["payment_clock_tasks"])
+        for event in events:
+            clock = clocks[event["sequence_index"]]
+            event["payment_evidence_time"] = _workflow_event_time(clock["source_event_time"])
     current_tasks = _current_workflow_tasks(
         process_instance_id,
         tasks,
@@ -1880,6 +1888,7 @@ def fetch_dingtalk_workflows(
                            title,
                            raw_payload->'operationRecords' AS operation_records,
                            raw_payload->'tasks' AS tasks,
+                           raw_payload->>'createTime' AS raw_create_time, create_time,
                            updated_at, deleted_at
                     FROM public.ding_approval_instance
                     WHERE (%s OR deleted_at IS NULL)
@@ -1911,6 +1920,17 @@ def fetch_dingtalk_workflows(
                 [instance_ids],
             ).fetchall()
             deletions = {(event["corp_id"], event["process_instance_id"]): event["deleted_at"] for event in events}
+            clock_instances = [row for row in instances if "raw_create_time" in row]
+            if clock_instances:
+                task_clocks = defaultdict(list)
+                for row in conn.execute("""
+                    SELECT corp_id, process_instance_id, activity_id, approver_user_id, result, start_time, end_time,
+                           jsonb_build_object('createTime',raw_payload->>'createTime','finishTime',raw_payload->>'finishTime') AS raw_payload
+                    FROM public.ding_approval_task WHERE process_instance_id=ANY(%s)
+                """, (sorted({r["process_instance_id"] for r in clock_instances}),)).fetchall():
+                    task_clocks[row["corp_id"], row["process_instance_id"]].append(row)
+                for row in clock_instances:
+                    row["payment_clock_tasks"] = task_clocks[row["corp_id"], row["process_instance_id"]]
         user_ids = _workflow_user_ids(instances)
         user_names: Dict[str, str] = {}
         for start in range(0, len(user_ids), 500):
@@ -2207,7 +2227,7 @@ def _oa_operation_times(instance, tasks):
 
     A unique executed task supplies the event time directly. Other events need
     matching instance-create and task-start/end offsets; uncertainty stays null.
-    This is confined to OA v2 and does not reinterpret legacy UTC callers.
+    OA reports and payment evidence share these times. Legacy event keys keep the original timestamp.
     """
     def instant(value):
         normalized = _workflow_event_time(value)

@@ -36,18 +36,18 @@ def test_common_preview_is_reusable_and_import_uses_original_source():
             assert main.load_external_expense_preview_rows(conn, [source])[0]["duplicate"]["request_id"] == root_id
 
 
-def test_scheduled_import_workflow_keeps_comments_as_candidates_across_rollover_and_review(monkeypatch):
+def test_preview_mode_keeps_scheduled_workflow_comments_as_candidates_across_rollover_and_review(monkeypatch):
     approval = uuid.uuid4().hex
     source = external_expense_test_row(approval, "76103", amount=100)
     event = {"event_key": "paid", "stage_name": "评论", "event_type": "ADD_REMARK",
              "comment": "付款完成", "trusted_finance": True, "operator_name": "出纳",
              "event_time": "2026-12-01T10:00:00+08:00"}
-    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
+    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "preview")
     monkeypatch.setattr(main, "fetch_external_expense_metadata", lambda keys: [{
         **source["request_data"]["raw_extra"]["external_source"], "source_id": source["source_id"],
         "source_type": "operation", "approval_result": "agree",
     }])
-    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda keys: [{
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda keys, **kwargs: [{
         "approval_no": approval, "process_instance_id": "instance-fixture", "status": "RUNNING",
         "result": "agree", "events": [event],
     }])
@@ -91,6 +91,10 @@ def test_manual_import_resolves_issues_and_requires_finance_confirmation(monkeyp
     regular = external_expense_test_row(unique + "-regular", "76106")
     sources = [flagged, regular]
     monkeypatch.setattr(main, "fetch_external_expenses", lambda keys: sources)
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda numbers, **kwargs: [
+        {"approval_no": no, "process_instance_id": f"instance-{no}", "status": "RUNNING", "events": []}
+        for no in numbers
+    ])
     with TestClient(main.app) as client:
         login(client)
         batch = client.post("/api/batches", json={"name": unique}).json()["batch"]

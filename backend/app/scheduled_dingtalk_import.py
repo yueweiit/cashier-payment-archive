@@ -7,41 +7,38 @@ import os
 import re
 import sqlite3
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from fastapi import HTTPException
 
 from .batch_operations import BatchOperationLease
-from .db import connect, erp_ownership_predicate
+from .db import connect
 from .dingtalk_import_state import (
-    PAID_REVIEW_PREFIX, SHANGHAI_TZ, daily_import_batch, designate_daily_import_batch,
-    record_import_issue, resolve_import_issue,
+    INACTIVE_WORKFLOW, PAID_REVIEW_PREFIX, SHANGHAI_TZ, current_import_issues, daily_import_batch, daily_import_period,
+    designate_daily_import_batch, erp_owns_import, import_payment_evidence, payment_event_recorded, record_import_issue,
+    resolve_import_issue, review_workflow, source_process_codes, tracked_import_issues,
 )
-from .dingtalk_payment_review import workflow_payment_evidence
 from .external_expenses import (
     ALLOWED_APPROVAL_STATUSES, ALLOWED_SOURCE_TYPES, PROCESS_SOURCE_CODES, SOURCE_LABELS,
-    ExternalExpenseError, approval_result_is_disallowed, china_workbench_external_expense_allowed,
+    ExternalExpenseError, approval_result_is_disallowed, china_workbench_external_expense_allowed, dingtalk_auto_payment_mode,
     fetch_dingtalk_workflows, fetch_external_expenses, preview_external_expenses,
-    resolve_effective_dingtalk_approval, source_connection, source_database_config,
+    source_connection, source_database_config,
 )
 from .main import (
-    ROLE_GENERAL_MANAGER, linked_dingtalk_workflow_instance, load_external_expense_preview_rows,
+    ROLE_GENERAL_MANAGER, load_external_expense_preview_rows,
     persist_external_expense_rows,
 )
+from . import main as workbench
 
 
 FIRST_ATTEMPT = time(8, 15)
 LAST_ATTEMPT = time(11, 55)
-INFO_ONLY_WARNING = re.compile(r"(?:月结|物流费用支出)包含 [0-9]+ 行付款明细，已按合计金额生成一条请款")
+INFO_ONLY_WARNING = re.compile(
+    r"(?:月结|物流费用支出)包含 [0-9]+ 行付款明细，已按合计金额生成一条请款|服务主体无法匹配预计支付账户，请人工填写"
+)
 LOGGER = logging.getLogger(__name__)
-
-
-def source_process_codes(source: str) -> set[str]:
-    if source in PROCESS_SOURCE_CODES:
-        return {PROCESS_SOURCE_CODES[source]}
-    configured = os.getenv(f"PAYMENT_DINGTALK_{source.upper()}_PROCESS_CODES", "")
-    return {code.strip() for code in configured.split(",") if code.strip()}
 
 
 def readiness_by_source(day: date) -> dict[str, bool]:
@@ -101,10 +98,8 @@ def row_key(row: dict) -> tuple[str, str]:
 
 
 def find_candidates(
-    batch: dict, day: date, sources: list[str], pending_issues: list
-) -> tuple[list[dict], set[tuple[str, str]]]:
-    start = date.fromisoformat(batch["start_date"])
-    end = min(day, date.fromisoformat(batch["end_date"]))
+    start: date, end: date, sources: list[str], pending_issues: list, *, retry_issues_only: bool,
+) -> tuple[list[dict], set[tuple[str, str]], list[dict]]:
 
     def in_period(value) -> bool:
         try:
@@ -112,17 +107,16 @@ def find_candidates(
         except ValueError:
             return False
 
-    preview = preview_external_expenses(
-        date_from=start, date_to=end, source_types=sources, include_applicant_options=False,
-    )
-    open_keys = {
-        row_key(row) for row in pending_issues
-        if row["source_type"] in sources and in_period(row["application_date"])
-        and not row["reason"].startswith(PAID_REVIEW_PREFIX)
-    }
-    wanted = {row_key(row) for row in preview["rows"] if in_period(row.get("application_date"))} | open_keys
+    open_keys = {row_key(row) for row in pending_issues if row["source_type"] in sources}
+    wanted = set(open_keys)
+    if not retry_issues_only and start <= end:
+        preview = preview_external_expenses(
+            date_from=start, date_to=end, source_types=sources, include_applicant_options=False,
+        )
+        wanted.update(row_key(row) for row in preview["rows"] if in_period(row.get("application_date")))
     keys = sorted(wanted)
     active_rows = []
+    moved_issues = []
     for offset in range(0, len(keys), 200):
         refetched = fetch_external_expenses([
             {"source_type": kind, "source_id": identity}
@@ -133,89 +127,42 @@ def find_candidates(
             if key not in wanted:
                 continue
             if not in_period(row.get("application_date")):
-                # A corrected date can move a pending issue outside this run's authority.
-                open_keys.discard(key)
+                if key in open_keys:
+                    moved_issues.append(row)
+                    open_keys.remove(key)
                 continue
             if (row.get("approval_status") in ALLOWED_APPROVAL_STATUSES
                     and not approval_result_is_disallowed(row.get("approval_result"))
                     and china_workbench_external_expense_allowed(row)):
                 active_rows.append(row)
-    return active_rows, open_keys
+    return active_rows, open_keys - {row_key(row) for row in active_rows}, moved_issues
 
 
-def review_workflow(row: dict, matches: list[dict]) -> tuple[dict, str | None]:
-    if not matches:
-        return row, "未查到钉钉审批流程，等待核对"
-    if len(matches) != 1 or matches[0].get("ambiguous_instance_identity"):
-        return row, "钉钉单号对应多个审批流程，请核对"
-    workflow = matches[0]
-    data = row["request_data"]
-    raw = data.get("raw_extra") or {}
-    source = raw.get("external_source") or {}
-    instance = str(workflow.get("process_instance_id") or "").strip()
-    kind = row["source_type"]
-    expected_codes = source_process_codes(kind)
-    expected_corp = os.getenv("PAYMENT_DINGTALK_OA_CORP_ID", "").strip() if kind in PROCESS_SOURCE_CODES else ""
-    identities = (
-        (row["approval_no"], workflow.get("approval_no")),
-        (data.get("dingding_id"), workflow.get("approval_no")),
-        (source.get("approval_no"), workflow.get("approval_no")),
-        (linked_dingtalk_workflow_instance(source), instance),
-        (source.get("workflow_process_instance_id"), instance),
-        (source.get("corp_id"), workflow.get("corp_id")),
-        (expected_corp, workflow.get("corp_id")),
-        (source.get("process_code"), workflow.get("process_code")),
-    )
-    if (not instance or source.get("lookup_status") == "conflict"
-            or any(expected and expected != actual for expected, actual in identities)
-            or (expected_codes and workflow.get("process_code") not in expected_codes)):
-        return row, "钉钉审批流程身份与请款来源不一致，请核对"
-    effective = resolve_effective_dingtalk_approval(source, workflow)
-    if effective["approval_result"] == "refuse":
-        return row, "钉钉审批已拒绝，请核对"
-    if (workflow.get("status") not in ALLOWED_APPROVAL_STATUSES
-            or approval_result_is_disallowed(workflow.get("result"))):
-        return row, "钉钉审批流程状态不允许导入，请核对"
-    events = workflow.get("events")
-    if not isinstance(events, list) or any(
-        not isinstance(event, dict) or (event.get("process_instance_id") and event["process_instance_id"] != instance)
-        for event in events
-    ):
-        return row, "钉钉流程记录不完整或审批实例不一致，请核对"
-    # Keep the verified OA identity for subsequent ERP ownership checks, sync and weekly rollover.
-    linked = {**source, "workflow_process_instance_id": instance}
-    for field in ("corp_id", "process_code"):
-        if workflow.get(field):
-            linked[field] = workflow[field]
-    checked = {**row, "request_data": {**data, "raw_extra": {**raw, "external_source": linked}}}
-    evidence = workflow_payment_evidence(events, approval_no=row["approval_no"], amount=data["amount"],
-                                         currency=data["currency"])
-    return checked, PAID_REVIEW_PREFIX + evidence if evidence else None
+@dataclass
+class ClassifiedExpenses:
+    accepted: list[dict] = field(default_factory=list)
+    issues: list[tuple[dict, str]] = field(default_factory=list)
+    duplicates: list[dict] = field(default_factory=list)
+    inactive: list[dict] = field(default_factory=list)
+    paid_skips: list[tuple[dict, str]] = field(default_factory=list)
+    payments_to_book: set[tuple[str, str]] = field(default_factory=set)
 
 
 def classify_candidates(
-    conn, rows: list[dict], *, workflows: dict[str, list[dict]] | None = None
-) -> tuple[list[dict], list[tuple[dict, str]], list[dict]]:
+    conn, rows: list[dict], *, workflows: dict[str, list[dict]],
+) -> ClassifiedExpenses:
     source_rows = {row_key(row): row for row in rows}
     approval_nos = {row.get("approval_no") for row in rows if row.get("approval_no")}
     # A later mirror refresh may omit an already observed payment comment.
-    paid_issues = conn.execute(
-        "SELECT * FROM dingtalk_import_issues WHERE resolved_at IS NULL AND reason LIKE ?",
-        (PAID_REVIEW_PREFIX + "%",),
-    ).fetchall()
-    paid_by_number = {issue["approval_no"]: issue for issue in paid_issues}
-    paid_by_source = {row_key(issue): issue for issue in paid_issues}
-    accepted = []
-    issues = []
-    duplicates = []
-    for row in load_external_expense_preview_rows(conn, rows, include_request_data=True):
+    prior_issues = tracked_import_issues(conn, rows)
+    result = ClassifiedExpenses()
+    can_book_payments = dingtalk_auto_payment_mode() == "apply"
+    for row in load_external_expense_preview_rows(conn, rows):
         if row["duplicate"]:
-            duplicates.append(row)
+            result.duplicates.append(row)
             continue
-        prior = paid_by_source.get(row_key(row)) or paid_by_number.get(row["approval_no"])
-        if prior is not None:
-            issues.append(({**row, "approval_no": prior["approval_no"]}, prior["reason"]))
-            continue
+        prior = prior_issues.get(row_key(row))
+        prior_paid = prior is not None and prior["reason"].startswith(PAID_REVIEW_PREFIX)
         problems = list(row["errors"])
         problems.extend(w for w in row["warnings"] if not INFO_ONLY_WARNING.fullmatch(w))
         related_in_run = [
@@ -226,29 +173,35 @@ def classify_candidates(
             problems.append("本次还发现了关联审批，请核对")
         if row["needs_workbench_sheet"]:
             problems.append("无法确认公司归组")
-        candidate = source_rows[row_key(row)]
-        if not problems and row["importable"]:
-            workflow_problem = None
-            if workflows is not None:
-                candidate, workflow_problem = review_workflow(candidate, workflows.get(row["approval_no"], []))
-            data = candidate["request_data"]
-            erp_owned = conn.execute(
-                f"""
-                SELECT {erp_ownership_predicate("incoming")}
-                FROM (SELECT NULL AS id, NULL AS logical_request_id, NULL AS copied_from_request_id,
-                             ? AS raw_extra_json, ? AS dingding_id) incoming
-                """,
-                (json.dumps(data.get("raw_extra") or {}, default=str), data["dingding_id"]),
-            ).fetchone()[0]
-            if erp_owned:
-                problems.append("付款由 ERP 管理，请在 ERP 核对")
-            elif workflow_problem:
-                problems.append(workflow_problem)
-        if problems:
-            issues.append((row, "、".join(dict.fromkeys(problems))))
+        matches = workflows.get(row["approval_no"], [])
+        original = source_rows[row_key(row)]
+        candidate, workflow_problem = review_workflow(original, matches)
+        if workflow_problem == INACTIVE_WORKFLOW and not row.get("source_conflict"):
+            result.inactive.append(row)
+            continue
+        paid, payment_problem = (None, None) if workflow_problem else import_payment_evidence(
+            conn, candidate, matches[0], apply_payments=can_book_payments,
+        )
+        if prior_paid and (not paid or prior["approval_no"] != row["approval_no"]):
+            continue
+        if payment_problem and not row["errors"]:
+            if not prior_paid:
+                result.paid_skips.append((row, PAID_REVIEW_PREFIX + paid.reason))
+            continue
+        if workflow_problem and not problems:
+            problems.append(workflow_problem)
+        if not problems and row["importable"] and erp_owns_import(conn, original, candidate):
+            problems.append("付款由 ERP 管理，请在 ERP 核对")
+        if paid and problems and row["importable"] and not related_in_run and not any("关联审批" in p for p in problems):
+            if not prior_paid:
+                result.paid_skips.append((row, PAID_REVIEW_PREFIX + paid.reason))
+        elif problems:
+            result.issues.append((row, "、".join(dict.fromkeys(problems))))
         elif row["importable"]:
-            accepted.append(candidate)
-    return accepted, issues, duplicates
+            result.accepted.append(candidate)
+            if paid:
+                result.payments_to_book.add((row["approval_no"], paid.event["event_key"]))
+    return result
 
 
 def save_run(conn, result: dict) -> dict:
@@ -274,16 +227,18 @@ def save_run(conn, result: dict) -> dict:
     return dict(conn.execute("SELECT * FROM dingtalk_import_runs WHERE run_day = ?", (result["run_day"],)).fetchone())
 
 
-def run_daily_import(at: datetime, *, dry_run: bool = False) -> dict[str, Any]:
+def run_daily_import(at: datetime, *, dry_run: bool = False, retry_issues_only: bool = False) -> dict[str, Any]:
     local = at.astimezone(SHANGHAI_TZ)
     day = local.date()
     day_text = day.isoformat()
     with connect() as conn:
         existing = conn.execute("SELECT * FROM dingtalk_import_runs WHERE run_day = ?", (day_text,)).fetchone()
-        if existing and existing["status"] == "succeeded" and not dry_run:
+        if existing and existing["status"] == "succeeded" and not (dry_run or retry_issues_only):
             return dict(existing)
         batch = daily_import_batch(conn, day)
-        pending = conn.execute("SELECT * FROM dingtalk_import_issues WHERE resolved_at IS NULL").fetchall()
+        if batch is not None:
+            period = daily_import_period(conn, batch, day)
+            pending = current_import_issues(conn, *period)
 
     result = {
         "run_day": day_text, "batch_id": batch["id"] if batch else None, "started_at": local.isoformat(),
@@ -295,6 +250,9 @@ def run_daily_import(at: datetime, *, dry_run: bool = False) -> dict[str, Any]:
         result["finished_at"] = datetime.now(SHANGHAI_TZ).isoformat()
         if dry_run:
             return {**result, "dry_run": True}
+        if retry_issues_only:
+            # The original daily receipt is immutable; the batch operation records this targeted retry.
+            return {**result, "retry_issues_only": True}
         if conn is not None:
             return save_run(conn, result)
         with connect() as status_conn:
@@ -303,9 +261,13 @@ def run_daily_import(at: datetime, *, dry_run: bool = False) -> dict[str, Any]:
     if batch is None:
         result["message"] = "请在工作台指定一个当前周草稿作为自动导入批次"
         return finish()
+    wanted_sources = [s for s in ALLOWED_SOURCE_TYPES if not retry_issues_only or any(r["source_type"] == s for r in pending)]
+    if not wanted_sources:
+        result.update(status="succeeded")
+        return finish()
     ready = readiness_by_source(day)
-    sources = [source for source in ALLOWED_SOURCE_TYPES if ready.get(source)]
-    waiting = "、".join(SOURCE_LABELS[source] for source in ALLOWED_SOURCE_TYPES if source not in sources)
+    sources = [source for source in wanted_sources if ready.get(source)]
+    waiting = "、".join(SOURCE_LABELS[source] for source in wanted_sources if source not in sources)
     if waiting and local.time() < LAST_ATTEMPT:
         result.update(status="waiting", message=f"等待钉钉中间表完成更新（{waiting}）")
         return finish()
@@ -315,49 +277,71 @@ def run_daily_import(at: datetime, *, dry_run: bool = False) -> dict[str, Any]:
     if waiting:
         result["message"] = f"待下次同步补查的来源（{waiting}）"
     try:
-        rows, open_keys = find_candidates(dict(batch), day, sources, pending)
+        rows, missing_issues, moved_issues = find_candidates(*period, sources, pending, retry_issues_only=retry_issues_only)
         with connect() as conn:
-            candidates, _, _ = classify_candidates(conn, rows)
+            preview = load_external_expense_preview_rows(conn, rows)
+            numbers = {r["approval_no"] for r in preview if r["approval_no"] and not r["duplicate"]}
+            if not retry_issues_only:
+                numbers.update(workbench.dingtalk_payable_numbers(conn, batch["id"]))
         workflows = defaultdict(list)
-        numbers = sorted({row["approval_no"] for row in candidates})
         if numbers:
-            for workflow in fetch_dingtalk_workflows(numbers, include_deleted=True):
+            for workflow in fetch_dingtalk_workflows(sorted(numbers), include_deleted=True):
                 workflows[workflow["approval_no"]].append(workflow)
         if dry_run:
             with connect() as conn:
-                accepted, issues, duplicates = classify_candidates(conn, rows, workflows=workflows)
-            result.update(status="succeeded", imported_count=len(accepted), duplicate_count=len(duplicates),
-                          issue_count=len(issues), processed_sources_json=json.dumps(sources))
+                candidates = classify_candidates(conn, rows, workflows=workflows)
+            result.update(status="succeeded", imported_count=len(candidates.accepted), duplicate_count=len(candidates.duplicates),
+                          issue_count=len(candidates.issues), processed_sources_json=json.dumps(sources))
             return finish()
         with BatchOperationLease(batch["id"], "external-expense-import", None) as operation, connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current_run = conn.execute("SELECT * FROM dingtalk_import_runs WHERE run_day = ?", (day_text,)).fetchone()
-            if current_run and current_run["status"] == "succeeded":
+            if current_run and current_run["status"] == "succeeded" and not retry_issues_only:
                 saved = dict(current_run)
                 operation.set_result(saved)
                 return saved
             target = daily_import_batch(conn, day)
-            if not target or target["id"] != batch["id"] or target["version"] != batch["version"]:
+            if (not target or target["id"] != batch["id"] or target["version"] != batch["version"]
+                    or daily_import_period(conn, target, day) != period):
                 raise HTTPException(status_code=409, detail="导入期间当前周批次有更新，将重新检查")
-            accepted, issues, duplicates = classify_candidates(conn, rows, workflows=workflows)
-            for missing in open_keys - {row_key(row) for row in rows}:
+            if retry_issues_only:
+                pending_keys = {row_key(r) for r in current_import_issues(conn, *period)}
+                rows = [row for row in rows if row_key(row) in pending_keys]
+                missing_issues &= pending_keys
+                moved_issues = [row for row in moved_issues if row_key(row) in pending_keys]
+            candidates = classify_candidates(conn, rows, workflows=workflows)
+            for missing in missing_issues:
                 resolve_import_issue(conn, *missing)
-            for row in duplicates:
+            for row in moved_issues:
+                conn.execute(
+                    """UPDATE dingtalk_import_issues SET application_date = ?
+                       WHERE source_type = ? AND source_id = ? AND resolved_at IS NULL""",
+                    (row.get("application_date"), *row_key(row)),
+                )
+            for row in [*candidates.duplicates, *candidates.inactive]:
                 resolve_import_issue(conn, *row_key(row))
-            for row, reason in issues:
+            for row, reason in candidates.issues:
                 record_import_issue(conn, row, day=day_text, reason=reason)
+            for row, reason in candidates.paid_skips:
+                # Keep the observed payment if the mirror later drops its comment, without opening a finance issue.
+                record_import_issue(conn, row, day=day_text, reason=reason)
+                resolve_import_issue(conn, *row_key(row))
             imported = persist_external_expense_rows(
-                conn, target, accepted, {}, actor_id=None, actor_role=ROLE_GENERAL_MANAGER, scheduled_day=day_text,
+                conn, target, candidates.accepted, {}, actor_id=None, actor_role=ROLE_GENERAL_MANAGER, scheduled_day=day_text,
             )
             for skipped in imported["errors"]:
-                row = next((item for item in accepted if row_key(item) == row_key(skipped)), None)
+                row = next((item for item in candidates.accepted if row_key(item) == row_key(skipped)), None)
                 if row:
                     record_import_issue(conn, row, day=day_text, reason="、".join(skipped["messages"]))
-            designate_daily_import_batch(conn, target["id"], None)
+            workbench.reconcile_confirmed_workflow_payments(conn, target["id"], workflows)
+            if any(not payment_event_recorded(conn, number, key) for number, key in candidates.payments_to_book):
+                raise HTTPException(status_code=409, detail="新增请款未能同时登记已确认的钉钉付款，本次导入已回退")
+            if not retry_issues_only:
+                designate_daily_import_batch(conn, target["id"], None)
             result.update(
                 status="succeeded", imported_count=imported["imported_rows"],
-                duplicate_count=len(duplicates) + imported["duplicate_rows"],
-                issue_count=len(issues) + imported["invalid_rows"], processed_sources_json=json.dumps(sources),
+                duplicate_count=len(candidates.duplicates) + imported["duplicate_rows"],
+                issue_count=len(candidates.issues) + imported["invalid_rows"], processed_sources_json=json.dumps(sources),
             )
             saved = finish(conn)
             operation.set_result(saved)
@@ -374,12 +358,13 @@ def run_daily_import(at: datetime, *, dry_run: bool = False) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="每日钉钉请款导入")
     parser.add_argument("--dry-run", action="store_true", help="预览本次结果")
+    parser.add_argument("--retry-issues", action="store_true", help="仅重新检查本期尚未导入的异常来源")
     args = parser.parse_args()
     now = datetime.now(SHANGHAI_TZ)
-    if not args.dry_run and not FIRST_ATTEMPT <= now.time() < time(12, 15):
+    if not args.dry_run and not args.retry_issues and not FIRST_ATTEMPT <= now.time() < time(12, 15):
         print(json.dumps({"status": "outside_morning_window"}))
         return 0
-    result = run_daily_import(now, dry_run=args.dry_run)
+    result = run_daily_import(now, dry_run=args.dry_run, retry_issues_only=args.retry_issues)
     print(json.dumps(result, ensure_ascii=False))
     return int(result["status"] == "failed")
 

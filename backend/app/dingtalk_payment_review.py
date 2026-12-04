@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from .dingtalk_status import DINGTALK_EXPLICIT_REFUSAL_RESULTS
-from .external_expenses import APPROVAL_REFERENCE_RE, DISALLOWED_APPROVAL_RESULT_RE
+from .external_expenses import APPROVAL_REFERENCE_RE, DISALLOWED_APPROVAL_RESULT_RE, SHANGHAI_TZ
 from .fx_rates import CURRENCY_ALIASES
 
 
@@ -20,29 +21,49 @@ _MONEY = re.compile(
 )
 _DATE = r"(?:(?:\d{2,4}年)?\d{1,2}月\d{1,2}[日号]?|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})"
 # Money in these clause patterns is replaced with = for an exact currency/amount match, ≠ otherwise.
+_PAYMENT_VERB = r"(?:支付|付款|付清|付完|付|打款|转账|汇款|转款|转(?:至|入|到)?工资卡|结清)"
 _DONE = re.compile(
-    rf"(?:{_DATE}:?)?(?:上述|该笔(?:款项)?|本(?:流程|单|笔|次)|这笔)?(?:财务|出纳|我司)?"
-    r"(?:已(?:经)?(?:全部|全额)?(?:支付|付款|付清|付|打款|转账|汇款|转(?:至|入|到)?工资卡)"
-    r"(?:[=≠])?(?:完毕|完结|完成|成功)?|(?:付款|支付|打款)完成|款(?:项)?已付(?:清)?)"
+    rf"(?:{_DATE}:?)?(?:上述|[本该这此](?:流程|审批单|单|笔|次))?(?:款项?|费用|货款|报销款)?(?:财务|出纳|我司|我)?"
+    rf"(?:实际)?(?:已(?:经)?(?:于{_DATE})?(?:全部|全额|实际|完成)?{_PAYMENT_VERB}"
+    r"(?:了)?[=≠]?(?:完毕|完结|完成|成功)?|(?:付款|支付|打款|转账|汇款)(?:完成|成功))(?:了)?"
 )
-_CASHIER_OUTLAY = re.compile(r"付(?![^,。;!?=≠]*(?:申请|审批|预计|计划|预算))[^,。;!?=≠]{0,36}(?:报销|费用?|补贴|货款|房租|租金):?[=≠]")
+_CASHIER_OUTLAY = re.compile(r"付(?!款[前后时]|[^,。;!?=≠]*(?:请|申请|审批|预计|计划|预算))[^,。;!?=≠]{0,36}(?:报销|费用?|补贴|货款|房租|租金):?[=≠]")
 _PROOF_NOTE = re.compile(
-    r"(?:(?:可(?:以)?|请)?(?:查看|核对|查收|参见|详见|见)|附上?|补充|补传)?"
+    r"(?:请|烦请|敬请)?(?:查收|知悉)|(?:(?:可(?:以)?|请)?(?:查看|核对|查收|参见|详见|见)|附上?|补充|补传)?"
     r"(?:付款|支付|转账|银行|汇款)?(?:截图|水单|凭证|回单|附件|图)(?:如[上下图]|见附件|已上传)?"
 )
 _PAYMENT_STAGE = re.compile(r"出纳(?:付款|支付)|付款\s*(?:\+|及上传|节点|后评论)|^(?:付款|支付)$|cajero\s+paga|pago\s*\+\s*comprobante", re.I)
 _VOUCHER = re.compile(r"(?:付款|支付|转账|汇款|银行|电子)(?:电子)?(?:水单|回单|凭证|回执)|银行转账记录")
+_EXPENSE_IMAGE = re.compile(r"发票|合同|(?:费用|报销)(?:明细|截图)")
+_SUPERSEDED_RECEIPT = re.compile(r"(?:上面|之前|前面|先前|前一)(?:那?[张个份]|的)?(?:付款|银行)?(?:回单|水单|凭证)(?:是|属于|发错|贴错|传错)[^,。;!\n]*")
 _CONTRADICTION = re.compile(
-    r"(?:未|没(?:有)?)(?:完成)?(?:付款|支付|付清|付|转账|打款|到账|成功)|待(?:付款|支付|付清)|"
-    r"部分(?:已)?(?:付款|支付)|一部分|尚欠|欠付|剩余|余款|尾款|首款|首付|预付[款金]|定金|订金|(?:仅|只)(?:已)?(?:付|支付)|"
+    rf"(?:未|没(?:有)?)(?:完成|实际|全额|全部)?(?:{_PAYMENT_VERB}|到账|成功)|待(?:付款|支付|付清)|"
+    rf"部分(?:已)?(?:付款|支付)|一部分|尚欠|欠付|剩余|余款|尾款|首款|首付|预付[款金]|定金|订金|(?:仅|只|先)(?:已)?{_PAYMENT_VERB}|"
     r"退(?:款|汇|回|还|票|账)|冲正|冲销|撤销|撤回|作废|失败|付错|错付|误付|重复付|"
+    rf"驳回|拒绝|拒付|撤单|止付|审批未通过|(?:取消|不要|请勿|暂停|暂缓|停止)(?:再)?{_PAYMENT_VERB}|"
     r"(?:客户|买方|对方).{0,12}(?:已(?:经|全部)?(?:付|支|转)|付款|支付|代付|垫付)"
 )
+_OTHER_REQUEST = re.compile(r"(?:另[一外]?|别的|其他|其它)(?:一?[张笔个份])?(?:审批|单据|请款|流程)|上一?[笔单]的?(?:付款|款项|转账)")
+_PENDING_STATEMENT = re.compile(
+    rf"(?:[本该这此](?:单|笔|次)(?:款项?)?)?(?:目前|当前|暂时)?"
+    rf"(?:(?:尚|还)?(?:未|没(?:有)?)|待|(?:请|烦请|麻烦)(?:财务|出纳)?(?:尽快)?(?:安排)?)"
+    rf"(?:实际|完成)?{_PAYMENT_VERB}[。!]*"
+)
+_REIMBURSEMENT_PENDING = re.compile(
+    r"(?:等待|待|尚未|未|申请|请|需要)(?:由)?(?:公司|财务)?报销|"
+    r"(?:申请人|员工|个人|本人|我)(?:已(?:经)?)?(?:先行?|自行)?(?:垫付|代垫|自付)"
+)
+_PAID_LANGUAGE = re.compile(rf"已(?:经)?(?:全部|全额|实际|完成)?{_PAYMENT_VERB}|(?:支付|付款|转账|打款|汇款)(?:完成|成功)")
+_REPORTED_AMOUNT = re.compile(
+    rf"(?:实付款?|实际(?:已(?:经)?)?{_PAYMENT_VERB}|{_PAYMENT_VERB}了|(?:更正|纠正|订正):?(?:本[单笔])?{_PAYMENT_VERB})"
+    r"(?:了)?(?:金额)?(?:为|是)?:?([=≠]|[+-]?\d)"
+)
+_UNQUALIFIED_AMOUNT = re.compile(rf"{_PAYMENT_VERB}(?:了)?[:：]?[+-]?\d")
 _UNCERTAIN = re.compile(r"[?？]|是否|尚未确认|假如|如(?:果|已|本|该)|若|(?:计划|预计|准备|拟|将要|将于|申请|同意).{0,10}(?:付|支付)|(?:请|待)确认(?:.*已)?")
 _COMBINED = re.compile(r"合并|合付|并付|一(?:并|起)(?:付|支付)")
 _LOCAL_CLOSE = re.compile(r"本(?:流程|单|审批单)([=≠])(?:货款|款项|费用)?(?:已)?(?:支付|付款)(?:完结|完成|完毕|结清)")
 _INSTALMENT = re.compile(
-    r"分期|分[一二三四五六七八九十\d]+次|每(?:次|期)|第[一二三四五六七八九十\d]+期|"
+    r"分期|分[一二两三四五六七八九十\d]+[次笔批]|分批(?:付|支)|每(?:次|期)|第[一二三四五六七八九十\d]+期|"
     r"(?:每|按)(?:个?月|年|季(?:度)?)(?:分|付|支)|(?:月|季)付"
 )
 _EACH = re.compile(r"每(?:次|期)(?:支付|付款)?([=≠])")
@@ -51,9 +72,13 @@ _FIRST_PAID = re.compile(r"第(?:一|1)期(?:(?:已(?:经)?(?:支付|付款)([=�
 _REASONS = {
     "combined": "钉钉合并付款注明本单款项已付清，请核对合并付款回单",
     "local": "钉钉注明本单款项已付清并附凭证，请核对银行流水",
+    "local_statement": "钉钉审批评论注明本单款项已付清，请核对银行流水",
     "outlay": "钉钉出纳付款备注与本单金额一致并附凭证，请核对银行流水",
     "voucher": "钉钉付款评论附有付款水单，请核对银行流水",
     "finance": "钉钉财务已确认付款，请核对银行流水",
+    "participant": "钉钉审批评论确认本笔已付款，请核对银行流水",
+    "first": "钉钉确认第一期已付，金额与本单一致，请核对该期银行流水",
+    "first_voucher": "钉钉第一期付款与本单金额一致并有付款水单，请核对该期银行流水",
 }
 
 
@@ -93,7 +118,7 @@ def _proof_media(event, field):
             continue
         if field == "attachments" and not _VOUCHER.search(name):
             continue
-        if field == "images" and (not has_image or (re.search(r"发票|合同", name) and not _VOUCHER.search(name))):
+        if field == "images" and (not has_image or (_EXPENSE_IMAGE.search(name) and not _VOUCHER.search(name))):
             continue
         # URL-only images have no stable identity. Preserve their count across signed URL refreshes.
         keys.append((file_id if "://" not in file_id else "", name if "://" not in name else ""))
@@ -102,10 +127,13 @@ def _proof_media(event, field):
 
 @dataclass(frozen=True)
 class _Note:
+    event: dict
     comment: str
     time: str
     trusted: bool
     payment_stage: bool
+    refused: bool
+    pending: bool
     can_confirm: bool
     vouchers: tuple
     images: tuple
@@ -117,12 +145,16 @@ def _notes(events):
             continue
         comment = _MENTION.sub("", unicodedata.normalize("NFKC", str(event.get("comment") or ""))).strip()
         stage = unicodedata.normalize("NFKC", str(event.get("stage_name") or ""))
-        result = str(event.get("result") or "").lower()
-        kind = str(event.get("event_type") or "").upper()
-        can_confirm = (kind in {"", "ADD_REMARK", "EXECUTE_TASK_NORMAL"} and not _UNCERTAIN.search(comment)
-                       and result not in DINGTALK_EXPLICIT_REFUSAL_RESULTS and not DISALLOWED_APPROVAL_RESULT_RE.search(result))
-        yield _Note(comment, str(event.get("event_time") or ""), event.get("trusted_finance") == 1,
-                    bool(_PAYMENT_STAGE.search(stage)), can_confirm,
+        result = str(event.get("result") or "").strip().lower()
+        kind = str(event.get("event_type") or "").strip().upper()
+        refused = bool(result in DINGTALK_EXPLICIT_REFUSAL_RESULTS or DISALLOWED_APPROVAL_RESULT_RE.search(result)
+                       or DISALLOWED_APPROVAL_RESULT_RE.search(kind) or "WITHDRAW" in kind)
+        can_confirm = kind in {"", "ADD_REMARK", "EXECUTE_TASK_NORMAL"} and not _UNCERTAIN.search(comment)
+        compact = re.sub(r"\s+", "", comment)
+        pending = bool(_PENDING_STATEMENT.fullmatch(compact) or _REIMBURSEMENT_PENDING.search(compact))
+        yield _Note(event, comment, str(event.get("payment_evidence_time", event.get("event_time")) or ""), event.get("trusted_finance") == 1,
+                    bool(_PAYMENT_STAGE.search(stage)), refused, pending,
+                    bool(can_confirm and not refused),
                     _proof_media(event, "attachments"), _proof_media(event, "images"))
 
 
@@ -131,12 +163,20 @@ def _marked_comment(comment, target=None):
     return _MONEY.sub(lambda m: "=" if target is None or _money(m) == target else "≠", text)
 
 
-def _statement_types(marked):
-    kinds = set()
+def _conflicting_reported_amount(compact):
+    return any(value != "=" for value in _REPORTED_AMOUNT.findall(compact))
+
+
+def _clauses(marked):
     for part in re.split(r"[,。;!\n]", APPROVAL_REFERENCE_RE.sub("", marked)):
         clause = re.sub(r"\s+", "", part)
-        if not clause:
-            continue
+        if clause:
+            yield clause
+
+
+def _statement_types(marked):
+    kinds = set()
+    for clause in _clauses(marked):
         if _DONE.fullmatch(clause):
             kinds.add("paid")
         elif _CASHIER_OUTLAY.fullmatch(clause):
@@ -149,8 +189,10 @@ def _statement_types(marked):
 def _simple_reason(note, kinds):
     if "other" in kinds:
         return None
-    if "paid" in kinds and (note.trusted or (note.payment_stage and note.vouchers)):
-        return "voucher" if note.vouchers else "finance"
+    if "paid" in kinds:
+        if note.vouchers:
+            return "voucher"
+        return "finance" if note.trusted else "participant"
     if "outlay" in kinds and note.trusted and note.payment_stage and (note.vouchers or note.images):
         return "outlay"
     return None
@@ -162,11 +204,13 @@ def payment_review_event_signature(events):
     for note in _notes(events):
         marked = _marked_comment(note.comment)
         kinds = _statement_types(marked)
-        specific = bool(_LOCAL_CLOSE.search(re.sub(r"\s+", "", marked)) or _COMBINED.search(note.comment))
-        financial = bool(_CONTRADICTION.search(note.comment) or _INSTALMENT.search(note.comment)
+        compact = re.sub(r"\s+", "", marked)
+        specific = bool(_LOCAL_CLOSE.search(compact) or _COMBINED.search(note.comment))
+        financial = bool(note.refused or note.pending or _CONTRADICTION.search(note.comment) or _INSTALMENT.search(note.comment)
+                         or _REPORTED_AMOUNT.search(compact)
                          or (note.can_confirm and (specific or _simple_reason(note, kinds))))
         if financial or note.vouchers:
-            items.append((note.time, note.comment if financial else "", note.trusted, note.payment_stage,
+            items.append((str(note.event.get("event_time") or ""), note.comment if financial else "", note.trusted, note.payment_stage,
                           note.vouchers, note.images if financial else ()))
     return sorted(items)
 
@@ -201,37 +245,127 @@ def _combined_matches(comment, marked, target, approval_no):
     )
 
 
-def workflow_payment_evidence(events, *, approval_no, amount, currency, paid_amount=0) -> str | None:
-    """Return a finance-review reason for an unpaid request with explicit workflow payment evidence."""
+@dataclass(frozen=True)
+class ConfirmedWorkflowPayment:
+    event: dict
+    reason: str
+    payment_date: str | None
+
+
+def _stated_day(value, source_day):
+    numbers = [int(n) for n in re.findall(r"\d+", value)]
+    month, day = numbers[-2:]
+    if len(numbers) == 3:
+        year = numbers[0] if numbers[0] >= 100 else 2000 + numbers[0]
+    elif source_day:
+        year = source_day.year - ((month, day) > (source_day.month, source_day.day))
+    else:
+        return None
+    try:
+        stated = date(year, month, day)
+    except ValueError:
+        return None
+    return stated if not source_day or stated <= source_day else None
+
+
+def _source_time(note):
+    try:
+        stamp = datetime.fromisoformat(note.time.replace("Z", "+00:00"))
+        return stamp.astimezone(SHANGHAI_TZ) if stamp.tzinfo else stamp.replace(tzinfo=SHANGHAI_TZ)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _stated_payment_dates(note, source_day):
+    stated = set()
+    for clause in _clauses(_marked_comment(note.comment)):
+        if _DONE.fullmatch(clause):
+            stated.update(_stated_day(value, source_day) for value in re.findall(_DATE, clause))
+    return stated
+
+
+def _confirmation(candidates, pending_at, *, reason=None):
+    """Prefer the dated transfer, then the earliest confirmation. Tie-break independently of refresh order."""
+    choices = []
+    stated_days = set()
+    for kind, note in candidates:
+        stamp = _source_time(note)
+        source_day = stamp.date() if stamp else None
+        stated = _stated_payment_dates(note, source_day)
+        if pending_at and (not stamp or stamp <= pending_at or any(not day or day < pending_at.date() for day in stated)):
+            continue
+        stated_days.update(stated - {None})
+        if len(stated) > 1 or len(stated_days) > 1:
+            return None
+        day = next(iter(stated), source_day)
+        iso_day = day.isoformat() if day else None
+        key = str(note.event.get("event_key") or "")
+        priority = (day is None, not key, not stated, iso_day or "", note.time, not note.vouchers, not note.trusted,
+                    key, note.comment)
+        choices.append((priority, ConfirmedWorkflowPayment(note.event, _REASONS[reason or kind], iso_day)))
+    return min(choices, key=lambda choice: choice[0])[1] if choices else None
+
+
+def confirmed_workflow_payment(events, *, approval_no, amount, currency, paid_amount=0) -> ConfirmedWorkflowPayment | None:
+    """Return the source confirming full payment of this unpaid request in its identified workflow."""
     target = (_decimal(amount), CURRENCY_ALIASES.get(str(currency or "").strip().upper()))
     approval_no = str(approval_no or "").strip()
     if not approval_no or target[0] is None or target[0] <= 0 or not target[1] or _decimal(paid_amount) != 0:
         return None
 
-    reasons = set()
-    recurring = first_paid = transfer_voucher = False
+    candidates = []
+    settlements = []
+    first_transfers = []
+    recurring = first_paid = False
+    pending_at = None
+    corrected_receipt = None
     each = set()
     for note in _notes(events):
         comment = note.comment
-        if not comment:
+        if _SUPERSEDED_RECEIPT.search(comment):
+            stamp = _source_time(note)
+            original = re.sub(r"\s+", "", _marked_comment(comment, target))
+            if not stamp or not note.can_confirm or not (note.vouchers or note.images) or _conflicting_reported_amount(original):
+                return None
+            if corrected_receipt is None or stamp > corrected_receipt[0]:
+                corrected_receipt = (stamp, note.event)
+            comment = _SUPERSEDED_RECEIPT.sub("", comment)
+            note = replace(note, comment=comment)
+        if note.refused:
+            return None
+        if note.pending:
+            stamp = _source_time(note)
+            if not stamp:
+                return None
+            pending_at = max(pending_at, stamp) if pending_at else stamp
             continue
         if _CONTRADICTION.search(comment):
             return None
+        if not comment:
+            continue
         if any(ordinal not in {"1", "一"} for ordinal in _ORDINAL.findall(comment)):
             return None
         recurring |= bool(_INSTALMENT.search(comment))
-        if not note.can_confirm:
-            continue
         marked = _marked_comment(comment, target)
         compact = re.sub(r"\s+", "", marked)
-
-        if _COMBINED.search(comment) or _LOCAL_CLOSE.search(compact):
-            if not (note.payment_stage and (note.vouchers or note.images)
-                    and _combined_matches(comment, compact, target, approval_no)):
-                return None
-            reasons.add("combined" if _COMBINED.search(comment) else "local")
+        # A stated actual amount can disprove full payment even when the author asks finance to check it.
+        # An itemized combined transfer reconciles each approval and its total separately below.
+        combined = _COMBINED.search(comment)
+        if (not combined or not note.can_confirm) and _conflicting_reported_amount(compact):
+            return None
+        if not note.can_confirm:
             continue
-        if set(APPROVAL_REFERENCE_RE.findall(comment)) - {approval_no}:
+
+        if combined or _LOCAL_CLOSE.search(compact):
+            if not _combined_matches(comment, compact, target, approval_no):
+                return None
+            if combined:
+                kind = "combined"
+            else:
+                kind = "local" if note.vouchers or note.images else "local_statement"
+            settlements.append((kind, note))
+            continue
+        if _OTHER_REQUEST.search(comment) or set(APPROVAL_REFERENCE_RE.findall(comment)) - {approval_no}:
             return None
         if _INSTALMENT.search(comment):
             each.update(_EACH.findall(compact))
@@ -240,17 +374,58 @@ def workflow_payment_evidence(events, *, approval_no, amount, currency, paid_amo
                 return None
             if "=" in paid_markers:
                 first_paid = True
+                direct = _FIRST_PAID.fullmatch(compact.rstrip(",。;!"))
+                if direct and direct[1] == "=":
+                    first_transfers.append(("first", note))
             continue
 
         kinds = _statement_types(marked)
-        if kinds & {"paid", "outlay"} and "≠" in marked:
+        if "outlay" in kinds and "≠" in marked:
+            return None
+        if _PAID_LANGUAGE.search(compact) and (
+            "≠" in marked or _UNQUALIFIED_AMOUNT.search(compact)
+            or ("other" in kinds and re.search(r"金额|币种", compact))
+        ):
             return None
         reason = _simple_reason(note, kinds)
         if reason:
-            reasons.add(reason)
-            transfer_voucher |= reason == "voucher"
+            candidates.append((reason, note))
+    if corrected_receipt:
+        candidates = [pair for pair in candidates if pair[1].event is corrected_receipt[1]]
+        settlements = [pair for pair in settlements if pair[1].event is corrected_receipt[1]]
+        first_transfers = [pair for pair in first_transfers if pair[1].event is corrected_receipt[1]]
     if recurring:
-        if first_paid and each == {"="} and transfer_voucher:
-            return "钉钉第一期付款与本单金额一致并有付款水单，请核对该期银行流水"
-        return None
-    return next((_REASONS[key] for key in _REASONS if key in reasons), None)
+        if not first_paid or each != {"="} or settlements:
+            return None
+        vouchers = [candidate for candidate in candidates if candidate[0] == "voucher"]
+        return _confirmation(vouchers + first_transfers, pending_at, reason="first_voucher" if vouchers else "first")
+    return _confirmation(settlements or candidates, pending_at)
+
+
+def workflow_payment_evidence(events, *, approval_no, amount, currency, paid_amount=0) -> str | None:
+    """Return a human-readable reason for existing review callers."""
+    evidence = confirmed_workflow_payment(events, approval_no=approval_no, amount=amount,
+                                         currency=currency, paid_amount=paid_amount)
+    return evidence.reason if evidence else None
+
+
+def confirmed_remaining_payment(events, *, approval_no, remaining, currency):
+    """Corroborate an explicitly quantified balance payment against the whole workflow."""
+    normalized = []
+    originals = {}
+    target = (_decimal(remaining), CURRENCY_ALIASES.get(str(currency or "").upper()))
+    for event in events:
+        comment = unicodedata.normalize("NFKC", str(event.get("comment") or "")).strip()
+        if comment.startswith("另一笔") and approval_no not in comment:
+            continue
+        marked = _marked_comment(comment, target)
+        # The existing finance workflow uses this wording when the invoice was paid by Yuewei.
+        if event.get("trusted_finance") and re.fullmatch(r"发票金额\s*=\s*[,。]\s*悦为支付[。!]?", marked):
+            event = {**event, "comment": "已支付" + _MONEY.search(comment)[0]}
+        normalized.append(event)
+        if set(_money(m) for m in _MONEY.finditer(str(event.get("comment") or ""))) == {target}:
+            originals[event.get("event_key")] = True
+    confirmation = confirmed_workflow_payment(normalized, approval_no=approval_no, amount=remaining, currency=currency)
+    if confirmation and confirmation.event.get("event_key") in originals:
+        return confirmation
+    return None
