@@ -38,6 +38,7 @@ import {
   User,
 } from "./api";
 import { useLanguage } from "./i18n";
+import { DingtalkOriginalLink } from "./DingtalkOriginalLink";
 import {
   compactDateTime,
   copyTextWithFallback,
@@ -681,7 +682,7 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
                   {!historyView && <td className="mexico-current-task-cell"><CurrentNodes item={item} /><CurrentApprovers item={item} /><small>{workflowStatusLabel(item, language)}</small></td>}
                   <td className="mexico-duration-actions">
                     {!historyView && <div className="mexico-node-age"><strong>{item.age_days} {t("天", "días")}</strong><small>{compactDateTime(item.current_node_entered_at, language)}</small></div>}
-                    <div className="mexico-row-actions"><button onClick={() => openDetail(item.id)}>{t("查看", "Ver")}</button><MexicoOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("原单", "Original")} />{!historyView && item.reminder && <button title={t("复制双语提醒", "Copiar recordatorio bilingüe")} onClick={() => copyReminder(item)}><ClipboardCopy size={15} /></button>}</div>
+                    <div className="mexico-row-actions"><button onClick={() => openDetail(item.id)}>{t("查看", "Ver")}</button><DingtalkOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("原单", "Original")} className="mexico-original-link" />{!historyView && item.reminder && <button title={t("复制双语提醒", "Copiar recordatorio bilingüe")} onClick={() => copyReminder(item)}><ClipboardCopy size={15} /></button>}</div>
                   </td>
                 </tr>
               ))}</tbody>
@@ -701,7 +702,7 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
                   </>}
                   <div><dt>{t("金额", "Importe")}</dt><dd>{formatOriginalMoney(item.amount, item.currency, language)}</dd></div>
                 </dl>
-                <footer><span>{item.approval_no}</span><div>{!historyView && item.reminder && <button onClick={(event) => { event.stopPropagation(); copyReminder(item); }}><ClipboardCopy size={15} />{t("提醒", "Recordar")}</button>}<MexicoOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("原单", "Original")} /><button>{t("查看", "Ver")}</button></div></footer>
+                <footer><span>{item.approval_no}</span><div>{!historyView && item.reminder && <button onClick={(event) => { event.stopPropagation(); copyReminder(item); }}><ClipboardCopy size={15} />{t("提醒", "Recordar")}</button>}<DingtalkOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("原单", "Original")} className="mexico-original-link" /><button>{t("查看", "Ver")}</button></div></footer>
               </article>
             ))}</div>
           </>
@@ -743,27 +744,6 @@ export function MexicoTrackingPage({ user, setMessage }: Props) {
         <MexicoSettingsDialog settings={settings} preview={preview} onClose={() => setSettingsOpen(false)} onSaved={(saved) => { setSettings(saved); setSettingsOpen(false); refreshAll(); setMessage(t("预警设置已保存", "Configuración guardada")); }} />
       )}
     </section>
-  );
-}
-
-function MexicoOriginalLink({ workflowUrl, desktopUrl, label, className = "mexico-original-link" }: {
-  workflowUrl?: string | null;
-  desktopUrl?: string | null;
-  label: string;
-  className?: string;
-}) {
-  const mobile = typeof navigator !== "undefined" && (
-    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
-    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
-  );
-  const opensClient = !mobile && Boolean(desktopUrl);
-  const href = opensClient ? desktopUrl : workflowUrl;
-  if (!href) return null;
-  return (
-    <a className={className} href={href} target={opensClient ? undefined : "_blank"} rel="noopener noreferrer"
-      onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
-      <ExternalLink size={15} />{label}
-    </a>
   );
 }
 
@@ -892,7 +872,7 @@ function MexicoDetailDrawer({
             <section className="mexico-detail-meta">
               <h3>{t("申请信息", "Información de solicitud")}</h3>
               <dl><div><dt>{t("原单公司", "Empresa de origen")}</dt><dd>{item.company_name || "—"}</dd></div><div><dt>{t("原始 Sheet", "Hoja de origen")}</dt><dd>{item.source_sheet || "—"}</dd></div><div><dt>{t("申请人", "Solicitante")}</dt><dd>{item.applicant_name || "—"}</dd></div><div><dt>{t("部门", "Departamento")}</dt><dd>{item.applicant_department || "—"}</dd></div><div><dt>{t("来源", "Origen")}</dt><dd>{mexicoSourceLabel(item.source_type, language)}</dd></div><div><dt>{t("申请日期", "Fecha de solicitud")}</dt><dd>{item.request_date || "—"}</dd></div><div><dt>{t("最近同步", "Última sincronización")}</dt><dd>{compactDateTime(item.last_synced_at, language)}</dd></div></dl>
-              <MexicoOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("在钉钉中查看流程", "Ver flujo en DingTalk")} className="mexico-workflow-link" />
+              <DingtalkOriginalLink workflowUrl={item.workflow_url} desktopUrl={item.workflow_desktop_url} label={t("在钉钉中查看流程", "Ver flujo en DingTalk")} className="mexico-workflow-link" />
             </section>
             <section className="mexico-timeline-section"><h3>{t("审批时间线", "Línea de aprobación")} <span>{item.events.length}</span></h3>{!item.events.length ? <div className="mexico-inline-empty">{t("尚未同步到流程节点", "Todavía no hay etapas sincronizadas")}</div> : <ol className="mexico-timeline">{item.events.map((event) => <li key={event.event_key || event.id} className={running && event.is_current ? "current" : ""}><i /><div className="mexico-timeline-card"><header><div><strong>{event.node_name || event.event_type || t("流程事件", "Evento")}</strong>{running && event.is_current && <span>{t("当前节点", "Actual")}</span>}</div><time>{compactDateTime(event.event_time, language)}</time></header><p className="mexico-event-operator"><UserRound size={14} />{event.operator_name || "—"}{event.result && ` · ${event.result}`}</p>{event.remark && <blockquote>{event.remark}</blockquote>}{((event.images?.length || 0) + (event.attachments?.length || 0)) > 0 && <small><Paperclip size={13} />{t("流程包含附件", "El evento contiene archivos")} {event.images?.length || 0} + {event.attachments?.length || 0}</small>}</div></li>)}</ol>}</section>
             <section className="mexico-attachments-section"><header><h3>{t("流程附件", "Archivos del flujo")} <span>{item.attachments.length}</span></h3><div className="mexico-attachment-actions"><small>{attachmentStatusText}</small><button disabled={preview || attachmentStarting} onClick={startAttachments}>{attachmentStarting ? <LoaderCircle className="spin" size={15} /> : <Paperclip size={15} />}{t("加载此单附件", "Cargar archivos de esta solicitud")}</button></div></header>{!item.attachments.length ? <div className="mexico-inline-empty">{t("暂无已同步附件", "No hay archivos sincronizados")}</div> : <div className="mexico-attachment-list">{item.attachments.map((attachment) => attachment.content_url ? <a key={attachment.id} href={scopedApiUrl(attachment.content_url)} target="_blank" rel="noreferrer"><FileText /><span><strong>{attachment.file_name}</strong><small>{attachment.mime_type || attachment.status}</small></span><ExternalLink /></a> : <div key={attachment.id} className="disabled"><FileText /><span><strong>{attachment.file_name}</strong><small>{attachment.last_error || attachment.status}</small></span></div>)}</div>}</section>

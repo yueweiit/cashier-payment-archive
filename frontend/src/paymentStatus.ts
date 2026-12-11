@@ -15,6 +15,7 @@ export function withReviewedPaymentFields<T extends RequestPayment>(draft: T, la
     dingtalk_reviewed_at: latest.dingtalk_reviewed_at,
     dingtalk_payment_review_reason: latest.dingtalk_payment_review_reason,
     dingtalk_payment_review_key: latest.dingtalk_payment_review_key,
+    recent_payment_review_pending: latest.recent_payment_review_pending,
   };
 }
 
@@ -25,6 +26,7 @@ export function requestPaymentStatus(request: RequestPayment): string {
 }
 
 export function recentPaymentKind(request: RequestPayment, now = new Date()): "paid" | "partial" | null {
+  if (request.recent_payment_review_pending === false) return null;
   const registeredDay = request.last_payment_registered_at?.slice(0, 10);
   if (!registeredDay) return null;
   const hour = 60 * 60 * 1000;
@@ -60,6 +62,7 @@ export function requestCanAddPayment(request: RequestPayment): boolean {
 
 export function matchesPaymentStatusFilter(request: RequestPayment, filter: string): boolean {
   if (!filter.trim()) return true;
+  if (filter === "近期付款") return request.recent_payment_review_pending === true;
   return filter === "已完成" ? requestIsCompleted(request) : requestPaymentStatus(request) === filter.trim();
 }
 

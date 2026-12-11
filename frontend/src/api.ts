@@ -360,6 +360,7 @@ export type PaymentRequest = {
   source_row?: number;
   payment_count?: number;
   last_payment_registered_at?: string | null;
+  recent_payment_review_pending?: boolean;
   updated_at?: string;
   raw_extra?: {
     external_source?: ExternalSourceSnapshot;
@@ -837,6 +838,12 @@ export type PaymentRecordPayload = {
 
 export type DingtalkPaymentDraft = Pick<PaymentRecordPayload, "amount" | "payment_date" | "remark"> & { evidence_key: string };
 
+export type DingtalkOriginalApproval = {
+  status: "matched" | "conflict" | "unmatched" | "deleted" | "unavailable";
+  workflow_url?: string;
+  workflow_desktop_url?: string;
+};
+
 export type PaymentSummary = {
   amount?: number;
   paid_amount: number;
@@ -1128,9 +1135,15 @@ export const api = {
   deleteRequest: (batchId: number, requestId: number, expectedVersion: number, reason = "") =>
     request<{ status: string }>(`/api/batches/${batchId}/requests/${requestId}?reason=${encodeURIComponent(reason)}&expected_version=${expectedVersion}`, { method: "DELETE" }),
   payments: (batchId: number, requestId: number, signal?: AbortSignal, suggestDingtalk = false) =>
-    request<{ payments: PaymentRecord[]; summary: PaymentSummary; dingtalk_payment_draft?: DingtalkPaymentDraft | null }>(
+    request<{ payments: PaymentRecord[]; summary: PaymentSummary; dingtalk_payment_draft?: DingtalkPaymentDraft | null; recent_payment_review_token?: string | null }>(
       `/api/batches/${batchId}/requests/${requestId}/payments${suggestDingtalk ? "?suggest_dingtalk=true" : ""}`, { signal },
     ),
+  reviewRecentPayments: (batchId: number, requestId: number, token: string) =>
+    request<{ recent_payment_review_pending: boolean }>(`/api/batches/${batchId}/requests/${requestId}/payments/review`, {
+      method: "POST", body: JSON.stringify({ review_token: token }),
+    }),
+  dingtalkOriginalApproval: (batchId: number, requestId: number, signal?: AbortSignal) =>
+    request<DingtalkOriginalApproval>(`/api/batches/${batchId}/requests/${requestId}/dingtalk-original`, { signal }),
   createPayment: (batchId: number, requestId: number, payload: PaymentRecordPayload & { expected_request_version: number }) =>
     request<{ payment: PaymentRecord; request: PaymentRequest }>(`/api/batches/${batchId}/requests/${requestId}/payments`, {
       method: "POST",

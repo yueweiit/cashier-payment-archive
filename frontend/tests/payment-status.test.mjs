@@ -27,6 +27,15 @@ test("recent ledger updates distinguish partial and full payment by Shanghai cal
   assert.equal(helpers.recentPaymentKind({ ...evidence, finance_review: "已付款", last_payment_registered_at: "2026-12-12T09:00:00" }, now), null);
 });
 
+test("recent payment filter and colors leave confirmed payments out of the reminder", () => {
+  const paid = {finance_review: "已付款", last_payment_registered_at: "2026-12-10T09:00:00", recent_payment_review_pending: true};
+  const confirmed = {...paid, recent_payment_review_pending: false};
+  assert.equal(helpers.matchesPaymentStatusFilter(paid, "近期付款"), true);
+  assert.equal(helpers.matchesPaymentStatusFilter(confirmed, "近期付款"), false);
+  assert.equal(helpers.recentPaymentKind(confirmed, new Date("2026-12-11T05:00:00Z")), null);
+  assert.equal(helpers.matchesPaymentStatusFilter(confirmed, "已付款"), true);
+});
+
 test("a refused request is complete while its financial facts remain unpaid", () => {
   assert.ok(helpers, "payment status helpers should exist");
   assert.equal(helpers.requestPaymentStatus(refused), "拒绝付款");

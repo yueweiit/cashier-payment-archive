@@ -1958,6 +1958,29 @@ textarea {
   color: #71838d;
 }
 
+.request-editor-title .request-editor-approval-reference {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.request-original-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  gap: 4px;
+  color: #17665c;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.request-original-link svg {
+  flex: none;
+}
+
 .request-editor-overview {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

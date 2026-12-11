@@ -195,6 +195,88 @@ def test_recent_payment_date_uses_registration_time_and_keeps_the_original_on_ro
     assert copied["last_payment_registered_at"] == request["last_payment_registered_at"]
 
 
+def test_recent_payment_confirmation_follows_existing_payments_but_not_new_ones(client):
+    batch = client.post("/api/batches", json={"name": "近期付款待核对"}).json()["batch"]["id"]
+    request_id = make_request(client, batch, "reviewed-payment")
+    base = f"/api/batches/{batch}"
+    url = f"{base}/requests/{request_id}/payments"
+    assert client.post(url, json={"amount": 30, "payment_date": "2026-12-03"}).is_success
+    active = client.get(base + "/requests", params={"finance_review": "近期付款"}).json()["requests"]
+    assert [r["id"] for r in active] == [request_id]
+    token = client.get(url).json()["recent_payment_review_token"]
+    assert client.post(url, json={"amount": 20, "payment_date": "2026-12-04"}).is_success
+    assert client.post(url + "/review", json={"review_token": token}).status_code == 409
+    details = client.get(url).json()
+    payload = {"review_token": details["recent_payment_review_token"]}
+    assert client.post(url + "/review", json=payload).is_success
+    assert client.post(url + "/review", json=payload).is_success
+    assert client.get(base + "/requests", params={"finance_review": "近期付款"}).json()["requests"] == []
+    confirmed = client.get(url).json()
+    assert confirmed["payments"] == details["payments"] and not confirmed["recent_payment_review_token"]
+    rollover = client.post(base + "/rollover", json={"name": "下一期付款待核对", "copy_mode": "unfinished"})
+    assert rollover.is_success, rollover.text
+    current = rollover.json()["batch"]["id"]
+    new_request, = client.get(f"/api/batches/{current}/requests").json()["requests"]
+    assert not new_request["recent_payment_review_pending"]
+    new_url = f"/api/batches/{current}/requests/{new_request['id']}/payments"
+    assert client.post(new_url, json={"amount": 50, "payment_date": "2026-12-05"}).is_success
+    refreshed, = client.get(f"/api/batches/{current}/requests", params={"finance_review": "近期付款"}).json()["requests"]
+    assert refreshed["id"] == new_request["id"] and refreshed["finance_review"] == "已付款"
+
+
+def test_recent_review_token_only_covers_the_payments_returned_in_the_same_view(client, monkeypatch):
+    batch = client.post("/api/batches", json={"name": "并发核对付款"}).json()["batch"]["id"]
+    request_id = make_request(client, batch, "concurrent-payment-review")
+    url = f"/api/batches/{batch}/requests/{request_id}/payments"
+    assert client.post(url, json={"amount": 30, "payment_date": "2026-12-03"}).is_success
+    original = main.payment_records_public
+
+    def record_another_payment(conn, request_id):
+        records = original(conn, request_id)
+        with db.connect() as other:
+            main.insert_payment_record_internal(other, request_id, amount=20, payment_date="2026-12-04", source_type="manual",
+                                                payer=None, payment_account=None, bank_reference=None, remark=None, user_id=None)
+        return records
+
+    with monkeypatch.context() as concurrent:
+        concurrent.setattr(main, "payment_records_public", record_another_payment)
+        response = client.get(url).json()
+    assert len(response["payments"]) == 1
+    current = client.get(url).json()
+    assert len(current["payments"]) == 2
+    assert client.post(url + "/review", json={"review_token": response["recent_payment_review_token"]}).status_code == 409
+
+
+def test_original_approval_link_uses_the_exact_visible_request(client, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    batch = client.post("/api/batches", json={"name": "原单核对"}).json()["batch"]["id"]
+    number = "original-approval"
+    request_id = make_request(client, batch, number)
+    result = workflow(number, process_instance_id=number)
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda numbers, **kwargs: [result])
+    url = f"/api/batches/{batch}/requests/{request_id}/dingtalk-original"
+    payload = client.get(url).json()
+    target, = parse_qs(urlsplit(payload["workflow_url"]).query)["url"]
+    assert parse_qs(urlsplit(target).query)["procInstId"] == [number]
+    assert payload["workflow_desktop_url"].startswith("dingtalk://dingtalkclient/")
+    result["process_instance_id"] = "unrelated-instance"
+    assert client.get(url).json()["status"] == "conflict"
+    result.update(process_instance_id=number, status="DELETED")
+    assert client.get(url).json()["status"] == "deleted"
+    with db.connect() as conn:
+        conn.execute("""UPDATE payment_requests SET raw_extra_json=json_remove(raw_extra_json,
+                        '$.external_source.process_instance_id') WHERE id=?""", (request_id,))
+    monkeypatch.setenv("PAYMENT_DINGTALK_OA_CORP_ID", "test-corp")
+    monkeypatch.setenv("PAYMENT_DINGTALK_OPERATION_PROCESS_CODES", "operation-template")
+    result.update(corp_id="outside-corp", status="RUNNING")
+    assert client.get(url).json()["status"] == "conflict"
+    result.update(corp_id="test-corp", process_code="unrelated-template")
+    assert client.get(url).json()["status"] == "unmatched"
+    result["process_code"] = "operation-template"
+    assert client.get(url).json()["status"] == "matched"
+
+
 def test_only_current_unique_evidence_can_create_a_payment(client, monkeypatch):
     monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
     batch = client.post("/api/batches", json={"name": "核实付款"}).json()["batch"]["id"]

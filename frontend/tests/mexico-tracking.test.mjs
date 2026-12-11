@@ -17,16 +17,14 @@ const permissionSource = readFileSync(new URL("../src/WorkspaceAccessFields.tsx"
 const styleSource = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 test("original form links open the desktop app or mobile AppLink without opening the local detail", () => {
-  const ast = ts.createSourceFile("MexicoTrackingPage.tsx", pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const component = ast.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "MexicoOriginalLink");
-  assert.ok(component, "missing shared original form link");
-  const compiled = ts.transpileModule(`import { ExternalLink } from "lucide-react";\n${component.getText(ast)}\nexport { MexicoOriginalLink };`, {
+  const component = readFileSync(new URL("../src/DingtalkOriginalLink.tsx", import.meta.url), "utf8");
+  const compiled = ts.transpileModule(component, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2020 },
   });
   function linkFor(navigator) {
     const exports = {};
     new Function("require", "exports", "navigator", compiled.outputText)(createRequire(import.meta.url), exports, navigator);
-    return exports.MexicoOriginalLink;
+    return exports.DingtalkOriginalLink;
   }
   const original = "https://applink.dingtalk.com/page/link?url=" + encodeURIComponent("https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?procInstId=test#approval");
   const desktopUrl = "dingtalk://dingtalkclient/page/link?url=" + encodeURIComponent("https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?procInstId=test#/approval");
@@ -35,10 +33,10 @@ test("original form links open the desktop app or mobile AppLink without opening
     [{ userAgent: "Chrome on Android Mobile" }, false],
     [{ userAgent: "Safari", platform: "MacIntel", maxTouchPoints: 5 }, false],
   ]) {
-    const MexicoOriginalLink = linkFor(device);
-    assert.equal(MexicoOriginalLink({ workflowUrl: null, label: "原单" }), null);
-    for (const label of ["原单", "Original", "在钉钉中查看流程"]) {
-      const link = MexicoOriginalLink({ workflowUrl: original, desktopUrl, label });
+    const OriginalLink = linkFor(device);
+    assert.equal(OriginalLink({ workflowUrl: null, label: "原单" }), null);
+    for (const label of ["原单", "Original", "在钉钉中查看流程", "打开钉钉原单"]) {
+      const link = OriginalLink({ workflowUrl: original, desktopUrl, label });
       assert.equal(link.type, "a");
       assert.equal(link.props.href, native ? desktopUrl : original);
       assert.equal(link.props.target, native ? undefined : "_blank");
@@ -49,7 +47,8 @@ test("original form links open the desktop app or mobile AppLink without opening
       assert.equal(stopped, true);
     }
   }
-  assert.equal((pageSource.match(/<MexicoOriginalLink\b/g) || []).length, 3, "desktop, mobile and detail all use the client link");
+  assert.equal((pageSource.match(/<DingtalkOriginalLink\b/g) || []).length, 3, "desktop, mobile and detail all use the client link");
+  assert.match(appSource, /<DingtalkOriginalLink\b/);
   assert.equal((pageSource.match(/label=\{t\("原单", "Original"\)\}/g) || []).length, 2);
 });
 

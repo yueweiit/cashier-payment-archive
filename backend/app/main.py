@@ -68,11 +68,13 @@ from .workbench_payment_review import (
     matching_payment_events, payment_reviews, prepare_payment_reviews, prior_period_auto_imports,
 )
 from .dingtalk_payment_review import cashier_approval_passed, confirmed_remaining_payment, workflow_payment_evidence_key
+from .dingtalk_approval_links import approval_applink, cached_approval_links
+from .recent_payment_reviews import pending_recent_payments, prepare_recent_payment_filter, recent_payment_review_token
 from .dingtalk_import_state import (
     PAID_REVIEW_PREFIX, SHANGHAI_TZ, application_date_sql, current_import_issues, daily_import_batch, daily_import_period,
     daily_import_summary, designate_daily_import_batch, erp_owns_import, import_payment_evidence, imported_source_map,
     linked_dingtalk_workflow_instance, list_unassigned_imports, payment_event_recorded, record_import_review,
-    resolve_import_issue, review_workflow, save_import_catch_up, shanghai_today, tracked_import_issues,
+    resolve_import_issue, review_workflow, save_import_catch_up, shanghai_today, source_process_codes, tracked_import_issues,
 )
 from .excel_io import (
     CORE_FIELDS,
@@ -530,6 +532,10 @@ class PaymentRecordPatch(BaseModel):
     reason: Optional[str] = None
     expected_request_version: Optional[int] = None
     expected_payment_version: Optional[int] = None
+
+
+class RecentPaymentReviewIn(BaseModel):
+    review_token: str = Field(min_length=64, max_length=64)
 
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
@@ -2603,6 +2609,8 @@ def workbench_request(row: sqlite3.Row | Dict[str, Any], *, for_export: bool = F
     request = row_to_dict(row)
     if "dingtalk_review_pending" in request:
         request["dingtalk_review_pending"] = bool(request["dingtalk_review_pending"])
+    if "recent_payment_review_pending" in request:
+        request["recent_payment_review_pending"] = bool(request["recent_payment_review_pending"])
     if not for_export:
         request["business_unit"] = business_unit_for_applicant(effective_request_applicant(request))
         request["workbench_sheet"] = workbench_sheet_name(request.get("source_sheet"), request.get("raw_extra"))
@@ -2708,6 +2716,8 @@ def payment_request_filter_parts(
         conditions.append(refused)
     elif normalized_finance_review == "付款待核对":
         conditions.append(f"(workbench_payment_review(payment_requests.id) AND NOT {refused})")
+    elif normalized_finance_review == "近期付款":
+        conditions.append("recent_payment_needs_review(payment_requests.id)")
     elif normalized_finance_review == "已完成":
         conditions.append(f"(finance_review = '已付款' OR {refused})")
     elif normalized_finance_review:
@@ -2777,6 +2787,7 @@ def list_requests(
         conn.execute("BEGIN")
         require_batch(conn, batch_id)
         holds = prepare_payment_reviews(conn, batch_id)
+        prepare_recent_payment_filter(conn, batch_id)
         access_sql, access_params = sheet_access_filter(conn, user)
         conditions.append(access_sql)
         params.extend(access_params)
@@ -2790,6 +2801,7 @@ def list_requests(
                    dingtalk_review.reviewed_at AS dingtalk_reviewed_at,
                    dingtalk_review.logical_request_id IS NOT NULL
                        AND dingtalk_review.reviewed_at IS NULL AS dingtalk_review_pending,
+                   recent_payment_needs_review(payment_requests.id) AS recent_payment_review_pending,
                    (SELECT COUNT(*) FROM payment_records WHERE payment_records.request_id = payment_requests.id) AS payment_count,
                    (SELECT MAX(COALESCE(original.created_at, CASE WHEN pay.source_type!='rollover' THEN pay.created_at END))
                         FROM payment_records pay LEFT JOIN payment_records original
@@ -3817,15 +3829,19 @@ def list_request_payments(
     user: Dict[str, Any] = Depends(current_china_user),
     suggest_dingtalk: bool = False,
 ) -> Dict[str, Any]:
+    can_review = not user.get("permission_preview") and user["role"] in FINANCE_FIELD_ROLES
     with connect() as conn:
-        batch = require_batch(conn, batch_id)
-        request_row = require_accessible_request(conn, batch_id, request_id, user)
+        require_batch(conn, batch_id)
+        require_accessible_request(conn, batch_id, request_id, user)
         if not user.get("permission_preview"):
             refresh_payment_summaries(conn, request_id, bump_version=False)
-            request_row = conn.execute("SELECT * FROM payment_requests WHERE id = ?", (request_id,)).fetchone()
+            conn.commit()
+        conn.execute("BEGIN")
+        batch = require_batch(conn, batch_id)
+        request_row = require_accessible_request(conn, batch_id, request_id, user)
         payments = payment_records_public(conn, request_id)
-        can_suggest = suggest_dingtalk and not user.get("permission_preview") and user["role"] in FINANCE_FIELD_ROLES
-        initial_source = payment_draft_source(conn, batch, request_row) if can_suggest else None
+        initial_source = payment_draft_source(conn, batch, request_row) if suggest_dingtalk and can_review else None
+        review_token = recent_payment_review_token(pending_recent_payments(conn, batch_id, request_id)) if can_review and not initial_source else None
     draft = None
     if initial_source:
         try:
@@ -3837,6 +3853,7 @@ def list_request_payments(
             batch = require_batch(conn, batch_id)
             request_row = require_accessible_request(conn, batch_id, request_id, user)
             payments = payment_records_public(conn, request_id)
+            review_token = recent_payment_review_token(pending_recent_payments(conn, batch_id, request_id))
             source = payment_draft_source(conn, batch, request_row)
             candidate = dingtalk_payment_draft(conn, request_row, source[1], workflows, payments) if source and workflows else None
             if candidate:
@@ -3845,6 +3862,7 @@ def list_request_payments(
                          "remark": str(confirmation.event.get("comment") or "").strip(), "evidence_key": evidence_key}
     return {
         "payments": payments,
+        "recent_payment_review_token": review_token,
         "dingtalk_payment_draft": draft,
         "summary": {
             "amount": request_row["amount"],
@@ -3856,6 +3874,72 @@ def list_request_payments(
             "payer": request_row["payer"],
         },
     }
+
+
+@app.post("/api/batches/{batch_id}/requests/{request_id}/payments/review")
+def confirm_recent_request_payments(
+    batch_id: int, request_id: int, payload: RecentPaymentReviewIn,
+    user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
+) -> Dict[str, Any]:
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_accessible_request(conn, batch_id, request_id, user)
+        entries = pending_recent_payments(conn, batch_id, request_id)
+        token = recent_payment_review_token(entries)
+        if token and token != payload.review_token:
+            raise HTTPException(status_code=409, detail={"code": "RECENT_PAYMENT_REVIEW_CHANGED",
+                "message": "付款明细有更新，请查看后再确认核对"})
+        if entries:
+            timestamp = now_iso()
+            conn.executemany("""
+                INSERT OR IGNORE INTO recent_payment_review_receipts(payment_root_id,fingerprint,reviewed_at,reviewed_by)
+                VALUES (?,?,?,?)
+            """, [(entry["payment_root_id"], entry["fingerprint"], timestamp, user["id"]) for entry in entries])
+    return {"recent_payment_review_pending": False}
+
+
+@app.get("/api/batches/{batch_id}/requests/{request_id}/dingtalk-original")
+def get_request_dingtalk_original(
+    batch_id: int, request_id: int,
+    user: Dict[str, Any] = Depends(current_china_user),
+) -> Dict[str, Any]:
+    with connect() as conn:
+        request = require_accessible_request(conn, batch_id, request_id, user)
+        number = str(request["dingding_id"] or "").strip()
+    if not number:
+        return {"status": "unmatched"}
+    try:
+        workflows = fetch_dingtalk_workflows([number], include_deleted=True)
+    except ExternalExpenseError:
+        return {"status": "unavailable"}
+    if not workflows:
+        return {"status": "unmatched"}
+    with connect() as conn:
+        current = require_accessible_request(conn, batch_id, request_id, user)
+        if str(current["dingding_id"] or "").strip() != number:
+            return {"status": "conflict"}
+        source = request_external_source(current)
+    workflow = workflows[0]
+    instance = workflow.get("process_instance_id")
+    instances = {value for value in (source.get("process_instance_id"), source.get("workflow_process_instance_id")) if value}
+    workbench_corp = os.getenv("PAYMENT_DINGTALK_OA_CORP_ID", "").strip()
+    expected_corp = source.get("corp_id") or workbench_corp
+    if (len(workflows) != 1 or workflow.get("approval_no") != number or workflow.get("ambiguous_instance_identity")
+            or len(instances) > 1 or (instances and instance not in instances) or source.get("lookup_status") == "conflict"
+            or (source.get("approval_no") and source["approval_no"] != number)
+            or (source.get("process_code") and source["process_code"] != workflow.get("process_code"))
+            or (expected_corp and expected_corp != workflow.get("corp_id"))):
+        return {"status": "conflict"}
+    if not instances:
+        allowed_codes = {code for kind in ALLOWED_SOURCE_TYPES for code in source_process_codes(kind)}
+        if not workbench_corp or workbench_corp != workflow.get("corp_id") or workflow.get("process_code") not in allowed_codes:
+            return {"status": "unmatched"}
+    if workflow.get("deleted_at") or workflow.get("status") == "DELETED":
+        return {"status": "deleted"}
+    url, desktop_url = cached_approval_links(approval_applink(workflow.get("corp_id"), instance), instance)
+    if not url:
+        return {"status": "unmatched"}
+    return {"status": "matched", "workflow_url": url, "workflow_desktop_url": desktop_url}
 
 
 @app.get("/api/batches/{batch_id}/requests/{request_id}/dingtalk-workflow")
@@ -9177,6 +9261,8 @@ def export_batch(
         batch = require_batch(conn, batch_id)
         holds = prepare_payment_reviews(conn, batch_id)
         resolved_lifecycle = request_lifecycle_for_user(user, dingtalk_lifecycle)
+        if filtered and finance_review == "近期付款":
+            prepare_recent_payment_filter(conn, batch_id)
         if filtered:
             conditions, params = payment_request_filter_parts(
                 batch_id,

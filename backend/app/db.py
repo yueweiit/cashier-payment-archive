@@ -1300,6 +1300,14 @@ def ensure_payment_detail_tables(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_payment_records_root ON payment_records(root_payment_id);
         CREATE INDEX IF NOT EXISTS idx_payment_records_hash ON payment_records(request_id, content_hash);
 
+        CREATE TABLE IF NOT EXISTS recent_payment_review_receipts (
+            payment_root_id INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            reviewed_at TEXT NOT NULL,
+            reviewed_by INTEGER REFERENCES users(id),
+            PRIMARY KEY (payment_root_id, fingerprint)
+        );
+
         CREATE TABLE IF NOT EXISTS payment_vouchers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             payment_id INTEGER NOT NULL REFERENCES payment_records(id) ON DELETE CASCADE,

@@ -52,6 +52,7 @@ import {
   HistoricalCurrencyRestorePreview,
   MexicoCompanySheet,
   type DingtalkAutoImportIssue,
+  type DingtalkOriginalApproval,
   type DingtalkPaymentDraft,
   DingtalkWorkflow,
   EmployeeDepartmentImportResult,
@@ -79,6 +80,7 @@ import {
 } from "./api";
 import { Login } from "./Login";
 import { Modal } from "./Modal";
+import { DingtalkOriginalLink } from "./DingtalkOriginalLink";
 import {
   DingtalkAutoImportPanel, DingtalkReviewControl, DingtalkUnassignedButton,
   matchesDingtalkImportFilter, useDingtalkImportSummary, type DingtalkImportFilter,
@@ -154,6 +156,7 @@ const calculatedRequestFields = new Set<keyof PaymentRequest>([
   "dingtalk_payment_review_reason",
   "dingtalk_payment_review_key",
   "last_payment_registered_at",
+  "recent_payment_review_pending",
   "business_unit",
   "paid_amount",
   "pending_amount",
@@ -2484,6 +2487,9 @@ function Workspace({
     () => paymentStatusCounts(visibleActiveRows),
     [visibleActiveRows],
   );
+  const recentPaymentCount = useMemo(() => gridRows.filter((row) => !row.__deleted && row.recent_payment_review_pending
+    && rowMatchesFilters(row, { ...filters, finance_review: "近期付款", general_manager_approval: "" }, ALL_SHEET)).length,
+  [gridRows, filters]);
   const batchCompletion = useMemo(() => paymentStatusCounts(gridRows.filter((row) => !row.__deleted)), [gridRows]);
   const showFilteredAmounts = hasActiveExportFilter;
   const mobileQuickFilter = filters.general_manager_approval === GENERAL_MANAGER_EMPTY_FILTER ? GENERAL_MANAGER_EMPTY_FILTER : filters.finance_review;
@@ -2722,7 +2728,11 @@ function Workspace({
     activateRequestEditor(request, initialTab);
   }
 
-  function applyMobileQuickFilter(filter: string) {
+  function applyQuickFilter(filter: string) {
+    if (filter === "近期付款") {
+      setActiveSheet(ALL_SHEET);
+      setImportFilter(null);
+    }
     setFilters((current) => ({
       ...current,
       finance_review: filter === GENERAL_MANAGER_EMPTY_FILTER ? "" : filter,
@@ -3424,6 +3434,7 @@ function Workspace({
               {[
                 ["", t("全部")],
                 [GENERAL_MANAGER_EMPTY_FILTER, t("待我审批")],
+                ...(canManageBatchOperations ? [["近期付款", t("近期付款", "Pagos recientes")]] : []),
                 ...financeStatusFilters.map((status) => [status, status === "已完成" ? t(status, "Completadas") : t(status)]),
               ].map(([value, label]) => (
                 <button
@@ -3431,7 +3442,7 @@ function Workspace({
                   className={mobileQuickFilter === value ? "active" : ""}
                   type="button"
                   aria-pressed={mobileQuickFilter === value}
-                  onClick={() => applyMobileQuickFilter(value)}
+                  onClick={() => applyQuickFilter(value)}
                 >
                   {label}
                 </button>
@@ -3460,8 +3471,10 @@ function Workspace({
               <span>—</span>
               <input type="number" min="0" step="0.01" value={filters.pending_amount_max} onChange={(event) => setFilters({ ...filters, pending_amount_max: event.target.value })} placeholder="最高" aria-label="最高待付金额" />
             </div>
-            <select value={filters.finance_review} onChange={(event) => setFilters({ ...filters, finance_review: event.target.value })} aria-label="财务审批">
+            <select value={filters.finance_review} onChange={(event) => event.target.value === "近期付款"
+              ? applyQuickFilter(event.target.value) : setFilters({ ...filters, finance_review: event.target.value })} aria-label="财务审批">
               <option value="">全部财务审批</option>
+              {canManageBatchOperations && <option value="近期付款">{t("近期付款", "Pagos recientes")}</option>}
               {financeStatusFilters.map((option) => <option key={option} value={option}>{option}</option>)}
             </select>
             <select value={filters.general_manager_approval} onChange={(event) => setFilters({ ...filters, general_manager_approval: event.target.value })} aria-label="总经理审批">
@@ -3554,6 +3567,12 @@ function Workspace({
             ))}
           </div>}
           <div className="filtered-summary-statuses">
+            {canManageBatchOperations && <button className={`summary-status${filters.finance_review === "近期付款" ? " active" : ""}`}
+              type="button" aria-pressed={filters.finance_review === "近期付款"}
+              title={t("近 7 天登记、还没核对的付款", "Pagos registrados en los últimos 7 días pendientes de revisión")}
+              onClick={() => applyQuickFilter(filters.finance_review === "近期付款" ? "" : "近期付款")}>
+              {t(`近期付款 ${recentPaymentCount} 单`, `Pagos recientes ${recentPaymentCount}`)}
+            </button>}
             <button className={`summary-status paid${filters.finance_review === "已付款" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "已付款" ? "" : "已付款" })}>{language === "es" ? `Pagado ${financeReviewCounts.paid}` : `已付款 ${financeReviewCounts.paid} 单`}</button>
             <button className={`summary-status partial${filters.finance_review === "部分付款" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "部分付款" ? "" : "部分付款" })}>{language === "es" ? `Pago parcial ${financeReviewCounts.partial}` : `部分付款 ${financeReviewCounts.partial} 单`}</button>
             <button className={`summary-status unpaid${filters.finance_review === "未付款" ? " active" : ""}`} type="button" onClick={() => setFilters({ ...filters, finance_review: filters.finance_review === "未付款" ? "" : "未付款" })}>{language === "es" ? `No pagado ${financeReviewCounts.unpaid}` : `未付款 ${financeReviewCounts.unpaid} 单`}</button>
@@ -3739,6 +3758,10 @@ function Workspace({
           request={editing}
           reviewRecord={gridRows.find((row) => row.id === editing.id) || editing}
           onReviewChanged={user.permission_preview || user.role === "business" ? undefined : refreshReviewedRequest}
+          onRecentPaymentReviewed={canManageBatchOperations ? (id) => {
+            setGridRows((rows) => rows.map((row) => row.id === id ? { ...row, recent_payment_review_pending: false } : row));
+            setMessage(t("付款核对已确认", "Revisión del pago confirmada"));
+          } : undefined}
           initialTab={editorInitialTab}
           confirmationOpen={Boolean(pendingEditorNavigation)}
           reason={reason}
@@ -4934,6 +4957,7 @@ function RequestEditor({
   request,
   reviewRecord,
   onReviewChanged,
+  onRecentPaymentReviewed,
   initialTab,
   confirmationOpen,
   reason,
@@ -4954,6 +4978,7 @@ function RequestEditor({
   request: Partial<PaymentRequest>;
   reviewRecord: Partial<PaymentRequest>;
   onReviewChanged?: (id: number, reviewedAt?: string) => Promise<void>;
+  onRecentPaymentReviewed?: (id: number) => void;
   initialTab: RequestEditorTab;
   confirmationOpen: boolean;
   reason: string;
@@ -4976,6 +5001,7 @@ function RequestEditor({
   const [workflow, setWorkflow] = useState<DingtalkWorkflow | null>(null);
   const [workflowLoading, setWorkflowLoading] = useState(false);
   const [workflowError, setWorkflowError] = useState("");
+  const [originalApproval, setOriginalApproval] = useState<{ id: number; number: string; value: DingtalkOriginalApproval } | null>(null);
   const [attachmentForm, setAttachmentForm] = useState({ label: "", url_path: "" });
   const [imageLabel, setImageLabel] = useState("");
   const [imageFile, setImageFile] = useState<File | null>(null);
@@ -4986,6 +5012,20 @@ function RequestEditor({
   const [saveConflict, setSaveConflict] = useState(false);
   const [previewImages, setPreviewImages] = useState<{ images: AttachmentLink[]; index: number } | null>(null);
   const [foreignAmountCorrection, setForeignAmountCorrection] = useState<number | null>(null);
+  useEffect(() => {
+    const id = request.id;
+    const number = request.dingding_id?.trim();
+    if (!id || !number) return;
+    const controller = new AbortController();
+    api.dingtalkOriginalApproval(batch.id, id, controller.signal).then((value) => {
+      if (!controller.signal.aborted) setOriginalApproval({ id, number, value });
+    }).catch(() => {
+      if (!controller.signal.aborted) setOriginalApproval({ id, number, value: { status: "unavailable" } });
+    });
+    return () => controller.abort();
+  }, [batch.id, request.id, request.dingding_id]);
+  const original = originalApproval?.id === form.id && originalApproval?.number === form.dingding_id?.trim()
+    ? originalApproval?.value : undefined;
   const fields: Array<keyof PaymentRequest> = [
     "dingding_id",
     "applicant",
@@ -5287,7 +5327,16 @@ function RequestEditor({
               )}
             </div>
             <span title={String(form.summary || "")}>{form.summary || "尚未填写摘要"}</span>
-            <small>{form.dingding_id ? `钉钉单号：${form.dingding_id}` : "钉钉单号未填写"}</small>
+            <small className="request-editor-approval-reference">
+              <span>{form.dingding_id ? `钉钉单号：${form.dingding_id}` : "钉钉单号未填写"}</span>
+              {original?.status === "matched" && <DingtalkOriginalLink workflowUrl={original.workflow_url}
+                desktopUrl={original.workflow_desktop_url} className="request-original-link"
+                label={t("打开钉钉原单", "Abrir original en DingTalk")} />}
+              {original?.status === "deleted" && <span>{t("钉钉原单已删除", "El original se eliminó de DingTalk")}</span>}
+              {original?.status === "conflict" && <span>{t("原单对应关系待核对", "Original pendiente de verificación")}</span>}
+              {original?.status === "unmatched" && <span>{t("暂无匹配的钉钉原单", "No se encontró el original en DingTalk")}</span>}
+              {original?.status === "unavailable" && <span>{t("暂时无法查询原单", "Original temporalmente no disponible")}</span>}
+            </small>
           </div>
           <button className="ghost-button" onClick={onCancel} type="button">关闭</button>
         </div>
@@ -5383,6 +5432,7 @@ function RequestEditor({
               request={paymentView as PaymentRequest}
               reason={reason}
               canManage={canManagePayments}
+              onRecentPaymentReviewed={erpOwned ? undefined : onRecentPaymentReviewed}
               onRequestChanged={async (updatedRequest) => {
                 setForm((current) => ({ ...current, ...updatedRequest }));
                 await onPaymentsChanged?.(updatedRequest);
@@ -5639,6 +5689,7 @@ function PaymentDetailsPanel({
   canManage,
   onRequestChanged,
   onRefreshRequest,
+  onRecentPaymentReviewed,
 }: {
   batch: Batch;
   request: PaymentRequest;
@@ -5646,6 +5697,7 @@ function PaymentDetailsPanel({
   canManage: boolean;
   onRequestChanged: (request: PaymentRequest) => Promise<void> | void;
   onRefreshRequest?: () => Promise<PaymentRequest | undefined>;
+  onRecentPaymentReviewed?: (id: number) => void;
 }) {
   const { t } = useLanguage();
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
@@ -5662,6 +5714,7 @@ function PaymentDetailsPanel({
   const [editingPaymentId, setEditingPaymentId] = useState<number | null>(null);
   const [paymentFormOpen, setPaymentFormOpen] = useState(false);
   const [paymentDraft, setPaymentDraft] = useState<DingtalkPaymentDraft | null>(null);
+  const [recentReviewToken, setRecentReviewToken] = useState<string | null>(null);
   const [draftEvidenceKey, setDraftEvidenceKey] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -5674,6 +5727,7 @@ function PaymentDetailsPanel({
     if (signal?.aborted) return;
     setPayments(result.payments);
     setSummary(result.summary);
+    setRecentReviewToken(result.recent_payment_review_token || null);
     if (suggestDingtalk) {
       const draft = result.dingtalk_payment_draft || null;
       setPaymentDraft(draft);
@@ -5686,6 +5740,7 @@ function PaymentDetailsPanel({
   useEffect(() => {
     paymentFormOpened.current = false;
     setPaymentDraft(null);
+    setRecentReviewToken(null);
     setPaymentForm({ ...emptyPaymentForm, payment_account: request.payment_account || "" });
     setEditingPaymentId(null);
     setPaymentFormOpen(false);
@@ -5732,6 +5787,24 @@ function PaymentDetailsPanel({
 
   function beginCreatePayment() {
     if (canAddPayment) openNewPayment(paymentDraft);
+  }
+
+  async function confirmRecentPaymentReview() {
+    if (!recentReviewToken || !onRecentPaymentReviewed) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.reviewRecentPayments(batch.id, request.id, recentReviewToken);
+      setRecentReviewToken(null);
+      onRecentPaymentReviewed(request.id);
+    } catch (err) {
+      setError(writeErrorMessage(err));
+      if (isApiError(err, "RECENT_PAYMENT_REVIEW_CHANGED")) {
+        await loadPayments().catch((refreshError) => setError(writeErrorMessage(refreshError)));
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 
   function beginEdit(payment: PaymentRecord) {
@@ -5875,6 +5948,10 @@ function PaymentDetailsPanel({
         </div>
         <div className="payment-section-actions">
           <StatusPill value={requestPaymentStatus({ ...request, finance_review: summary.finance_review })} />
+          {recentReviewToken && onRecentPaymentReviewed && <button className="ghost-button" type="button"
+            disabled={busy} onClick={() => void confirmRecentPaymentReview()}>
+            {t("确认已核对", "Confirmar revisión")}
+          </button>}
           {canAddPayment && !paymentFormOpen && (
             <button className="primary-button" type="button" onClick={beginCreatePayment}>
               <Plus size={16} />新增付款
