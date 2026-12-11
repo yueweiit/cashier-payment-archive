@@ -64,10 +64,10 @@ from .daily_payables import (
 )
 from .daily_payables_export import MAX_CONCURRENT_EXPORTS, export_daily_payables_workbook
 from .workbench_payment_review import (
-    REVIEW_ACTION, PaymentReview, confirmed_payment_candidates, dingtalk_payable_numbers,
+    REVIEW_ACTION, PaymentReview, confirmed_payment_candidates, dingtalk_payable_numbers, dingtalk_payment_draft,
     matching_payment_events, payment_reviews, prepare_payment_reviews, prior_period_auto_imports,
 )
-from .dingtalk_payment_review import cashier_approval_passed, confirmed_remaining_payment
+from .dingtalk_payment_review import cashier_approval_passed, confirmed_remaining_payment, workflow_payment_evidence_key
 from .dingtalk_import_state import (
     PAID_REVIEW_PREFIX, SHANGHAI_TZ, application_date_sql, current_import_issues, daily_import_batch, daily_import_period,
     daily_import_summary, designate_daily_import_batch, erp_owns_import, import_payment_evidence, imported_source_map,
@@ -515,6 +515,7 @@ class PaymentRecordIn(BaseModel):
     payment_account: Optional[str] = None
     bank_reference: Optional[str] = None
     remark: Optional[str] = None
+    dingtalk_payment_evidence_key: Optional[str] = Field(default=None, max_length=64)
     reason: Optional[str] = None
     expected_request_version: Optional[int] = None
 
@@ -2789,7 +2790,11 @@ def list_requests(
                    dingtalk_review.reviewed_at AS dingtalk_reviewed_at,
                    dingtalk_review.logical_request_id IS NOT NULL
                        AND dingtalk_review.reviewed_at IS NULL AS dingtalk_review_pending,
-                   (SELECT COUNT(*) FROM payment_records WHERE payment_records.request_id = payment_requests.id) AS payment_count
+                   (SELECT COUNT(*) FROM payment_records WHERE payment_records.request_id = payment_requests.id) AS payment_count,
+                   (SELECT MAX(COALESCE(original.created_at, CASE WHEN pay.source_type!='rollover' THEN pay.created_at END))
+                        FROM payment_records pay LEFT JOIN payment_records original
+                            ON original.id=pay.root_payment_id AND original.source_type!='rollover'
+                        WHERE pay.request_id=payment_requests.id) AS last_payment_registered_at
             FROM payment_requests
             LEFT JOIN (SELECT logical_request_id AS erp_logical_root, owner FROM erp_operating_expense_ownership) erp_ownership
                 ON erp_ownership.erp_logical_root=COALESCE(NULLIF(payment_requests.logical_request_id,0), payment_requests.id)
@@ -3791,21 +3796,56 @@ def delete_request(
     return {"status": "ok"}
 
 
+def payment_draft_source(conn, batch, request_row):
+    approval_no = str(request_row["dingding_id"] or "").strip()
+    source = request_external_source(request_row)
+    if (batch["status"] != "draft" or not approval_no or (request_row["pending_amount"] or 0) <= 0
+            or not (source.get("process_instance_id") or source.get("workflow_process_instance_id"))
+            or erp_owned_request_ids(conn, request_id=request_row["id"])
+            or conn.execute("""
+                SELECT 1 FROM payment_requests p WHERE TRIM(p.dingding_id)=? AND p.id!=?
+                    AND (p.batch_id=? OR COALESCE(NULLIF(p.logical_request_id,0),p.id)!=?)
+            """, (approval_no, request_row["id"], batch["id"], request_row["logical_request_id"] or request_row["id"])).fetchone()):
+        return None
+    return approval_no, source
+
+
 @app.get("/api/batches/{batch_id}/requests/{request_id}/payments")
 def list_request_payments(
     batch_id: int,
     request_id: int,
     user: Dict[str, Any] = Depends(current_china_user),
+    suggest_dingtalk: bool = False,
 ) -> Dict[str, Any]:
     with connect() as conn:
-        require_batch(conn, batch_id)
+        batch = require_batch(conn, batch_id)
         request_row = require_accessible_request(conn, batch_id, request_id, user)
         if not user.get("permission_preview"):
             refresh_payment_summaries(conn, request_id, bump_version=False)
             request_row = conn.execute("SELECT * FROM payment_requests WHERE id = ?", (request_id,)).fetchone()
         payments = payment_records_public(conn, request_id)
+        can_suggest = suggest_dingtalk and not user.get("permission_preview") and user["role"] in FINANCE_FIELD_ROLES
+        initial_source = payment_draft_source(conn, batch, request_row) if can_suggest else None
+    draft = None
+    if initial_source:
+        try:
+            workflows = fetch_dingtalk_workflows([initial_source[0]], include_deleted=True)
+        except ExternalExpenseError:
+            workflows = []
+        with connect() as conn:
+            conn.execute("BEGIN")
+            batch = require_batch(conn, batch_id)
+            request_row = require_accessible_request(conn, batch_id, request_id, user)
+            payments = payment_records_public(conn, request_id)
+            source = payment_draft_source(conn, batch, request_row)
+            candidate = dingtalk_payment_draft(conn, request_row, source[1], workflows, payments) if source and workflows else None
+            if candidate:
+                amount, confirmation, evidence_key = candidate
+                draft = {"amount": amount, "payment_date": confirmation.payment_date or "",
+                         "remark": str(confirmation.event.get("comment") or "").strip(), "evidence_key": evidence_key}
     return {
         "payments": payments,
+        "dingtalk_payment_draft": draft,
         "summary": {
             "amount": request_row["amount"],
             "paid_amount": request_row["paid_amount"],
@@ -3886,6 +3926,18 @@ def create_request_payment(
     payload: PaymentRecordIn,
     user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
 ) -> Dict[str, Any]:
+    evidence_key = payload.dingtalk_payment_evidence_key
+    workflows = []
+    if evidence_key:
+        with connect() as conn:
+            batch = require_batch(conn, batch_id)
+            request_row = require_accessible_request(conn, batch_id, request_id, user)
+            source = payment_draft_source(conn, batch, request_row)
+        if source:
+            try:
+                workflows = fetch_dingtalk_workflows([source[0]], include_deleted=True)
+            except ExternalExpenseError as exc:
+                raise HTTPException(status_code=503, detail="暂时无法核对钉钉付款信息，请稍后再保存") from exc
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         ensure_batch_operation_available(conn, batch_id)
@@ -3900,6 +3952,15 @@ def create_request_payment(
         )
         if workbench_request(request_row)["payment_status"] == "拒绝付款":
             raise HTTPException(status_code=409, detail="该请款已拒绝付款，不能新增付款明细")
+        linked_evidence = None
+        if evidence_key:
+            source = payment_draft_source(conn, batch, request_row)
+            existing = conn.execute("SELECT amount,payment_date FROM payment_records WHERE request_id=?", (request_id,)).fetchall()
+            candidate = dingtalk_payment_draft(conn, request_row, source[1], workflows, existing) if source and workflows else None
+            if not candidate or candidate[2] != evidence_key:
+                raise HTTPException(status_code=409, detail={"code": "DINGTALK_PAYMENT_DRAFT_CHANGED",
+                    "message": "这条钉钉付款信息已登记或发生变化，请核对最新明细"})
+            linked_evidence = candidate[1].event
         payment_id = insert_payment_record_internal(
             conn,
             request_id,
@@ -3920,6 +3981,12 @@ def create_request_payment(
             """,
             (payment_id,),
         ).fetchone()
+        receipt = row_to_dict(row)
+        if linked_evidence:
+            workflow = workflows[0]
+            store_workflow_event(conn, request_id, linked_evidence, "applied", "财务核对后已登记", payment_id, now_iso())
+            receipt.update(approval_no=workflow["approval_no"], process_instance_id=workflow["process_instance_id"],
+                           corp_id=workflow.get("corp_id"), event_key=linked_evidence["event_key"], payment_evidence_key=evidence_key)
         write_audit(
             conn,
             user["id"],
@@ -3927,7 +3994,7 @@ def create_request_payment(
             "payment_record",
             payment_id,
             batch_id,
-            new_value=row_to_dict(row),
+            new_value=receipt,
             reason=payload.reason,
         )
         request_after = conn.execute("SELECT * FROM payment_requests WHERE id = ?", (request_id,)).fetchone()
@@ -6789,7 +6856,7 @@ def reconcile_confirmed_workflow_payments(conn, batch_id, workflows, *, actor_id
         write_audit(conn, actor_id, "payment.auto_create_from_dingtalk", "payment_record", payment_id,
                     batch_id=batch_id, new_value={"request_id": request_id, "approval_no": approval,
                         "process_instance_id": instance, "corp_id": workflows[approval][0].get("corp_id"),
-                        "event_key": key, "amount": amount,
+                        "event_key": key, "payment_evidence_key": workflow_payment_evidence_key(event), "amount": amount,
                         "currency": row["currency"], "payment_date": confirmation.payment_date, "operator": operator})
         posted[request_id] = key
     if posted and touch:
@@ -7485,6 +7552,13 @@ def _sync_external_expense_metadata_blocking(
                             classification = "review_required"
                             classification_reason = "付款评论未能确认剩余金额"
                             review_required += 1
+                        elif auto_payment_mode == "apply" and payment_event_recorded(
+                            conn, approval_no, event_key, process_instance_id=workflow["process_instance_id"],
+                            corp_id=workflow.get("corp_id"), evidence_key=workflow_payment_evidence_key(event), exact=True,
+                        ):
+                            classification = "already_applied"
+                            classification_reason = "该流程证据已登记付款"
+                            already_applied += 1
                         elif auto_payment_mode == "apply":
                             candidate_request_ids.add(request_id)
                             payment_candidates += 1
@@ -7519,6 +7593,9 @@ def _sync_external_expense_metadata_blocking(
                                     "request_id": request_id,
                                     "approval_no": approval_no,
                                     "event_key": event_key,
+                                    "process_instance_id": workflow["process_instance_id"],
+                                    "corp_id": workflow.get("corp_id"),
+                                    "payment_evidence_key": workflow_payment_evidence_key(event),
                                     "amount": pending_amount,
                                     "payment_date": payment_date,
                                     "operator": event.get("operator_name"),

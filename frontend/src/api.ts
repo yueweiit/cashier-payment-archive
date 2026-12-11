@@ -359,6 +359,7 @@ export type PaymentRequest = {
   workbench_sheet?: string;
   source_row?: number;
   payment_count?: number;
+  last_payment_registered_at?: string | null;
   updated_at?: string;
   raw_extra?: {
     external_source?: ExternalSourceSnapshot;
@@ -831,7 +832,10 @@ export type PaymentRecordPayload = {
   reason?: string;
   expected_request_version?: number;
   expected_payment_version?: number;
+  dingtalk_payment_evidence_key?: string;
 };
+
+export type DingtalkPaymentDraft = Pick<PaymentRecordPayload, "amount" | "payment_date" | "remark"> & { evidence_key: string };
 
 export type PaymentSummary = {
   amount?: number;
@@ -1123,8 +1127,10 @@ export const api = {
     }),
   deleteRequest: (batchId: number, requestId: number, expectedVersion: number, reason = "") =>
     request<{ status: string }>(`/api/batches/${batchId}/requests/${requestId}?reason=${encodeURIComponent(reason)}&expected_version=${expectedVersion}`, { method: "DELETE" }),
-  payments: (batchId: number, requestId: number, signal?: AbortSignal) =>
-    request<{ payments: PaymentRecord[]; summary: PaymentSummary }>(`/api/batches/${batchId}/requests/${requestId}/payments`, { signal }),
+  payments: (batchId: number, requestId: number, signal?: AbortSignal, suggestDingtalk = false) =>
+    request<{ payments: PaymentRecord[]; summary: PaymentSummary; dingtalk_payment_draft?: DingtalkPaymentDraft | null }>(
+      `/api/batches/${batchId}/requests/${requestId}/payments${suggestDingtalk ? "?suggest_dingtalk=true" : ""}`, { signal },
+    ),
   createPayment: (batchId: number, requestId: number, payload: PaymentRecordPayload & { expected_request_version: number }) =>
     request<{ payment: PaymentRecord; request: PaymentRequest }>(`/api/batches/${batchId}/requests/${requestId}/payments`, {
       method: "POST",

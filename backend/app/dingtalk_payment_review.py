@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, replace
@@ -484,3 +486,46 @@ def confirmed_remaining_payment(events, *, approval_no, remaining, currency):
     if confirmation and confirmation.event.get("event_key") in originals:
         return confirmation
     return None
+
+
+def suggested_workflow_payment(events, *, approval_no, amount, currency, remaining, workflow, source):
+    """Use a documented payment as an editable draft, including an explicitly reported partial amount."""
+    balance = _decimal(remaining)
+    if balance is None or balance <= 0:
+        return None
+    if balance == _decimal(amount):
+        confirmation = confirmed_workflow_payment(events, approval_no=approval_no, amount=amount, currency=currency,
+                                                  workflow=workflow, source=source)
+    else:
+        confirmation = confirmed_remaining_payment(events, approval_no=approval_no, remaining=remaining, currency=currency)
+    if confirmation and confirmation.event.get("trusted_finance"):
+        return balance, confirmation
+
+    # A strictly stated partial amount can populate a form without qualifying for automatic posting.
+    currency_code = CURRENCY_ALIASES.get(str(currency or "").upper())
+    stated_amounts = set()
+    for note in _notes(events):
+        if not note.trusted or not note.can_confirm:
+            continue
+        amounts = list(_MONEY.finditer(note.comment))
+        clause = re.sub(r"\s+", "", _marked_comment(note.comment)).rstrip("。!")
+        if len(amounts) == 1 and _DONE.fullmatch(clause):
+            value, unit = _money(amounts[0])
+            if unit == currency_code and 0 < value <= balance and value.as_tuple().exponent >= -2:
+                stated_amounts.add(value)
+    if len(stated_amounts) != 1:
+        return None
+    value, = stated_amounts
+    confirmation = confirmed_workflow_payment(events, approval_no=approval_no, amount=value, currency=currency)
+    if confirmation and confirmation.event.get("trusted_finance"):
+        return value, confirmation
+    return None
+
+
+def workflow_payment_evidence_key(event):
+    """Keep the payment source stable when a workflow refresh relabels a comment's stage."""
+    comment = " ".join(unicodedata.normalize("NFKC", str(event.get("comment") or "")).split())
+    facts = [event.get(field) or "" for field in (
+        "process_instance_id", "activity_id", "event_type", "operator_id", "event_time",
+    )]
+    return hashlib.sha256(json.dumps([*facts, comment], ensure_ascii=False).encode()).hexdigest()

@@ -17,6 +17,16 @@ const held = {
   dingtalk_payment_review_reason: "评论金额与当前待付款金额不一致", dingtalk_payment_review_key: "current-evidence",
 };
 
+test("recent ledger updates distinguish partial and full payment by Shanghai calendar day", () => {
+  const now = new Date("2026-12-10T16:00:00Z");
+  const evidence = { last_payment_registered_at: "2026-12-05T09:30:00", actual_payment_date: "2026-11-15" };
+  assert.equal(helpers.recentPaymentKind({ ...evidence, finance_review: "部分付款" }, now), "partial");
+  assert.equal(helpers.recentPaymentKind({ ...evidence, finance_review: "已付款" }, now), "paid");
+  assert.equal(helpers.recentPaymentKind({ ...evidence, finance_review: "未付款" }, now), null);
+  assert.equal(helpers.recentPaymentKind({ ...evidence, finance_review: "已付款", last_payment_registered_at: "2026-12-04T23:59:59" }, now), null);
+  assert.equal(helpers.recentPaymentKind({ ...evidence, finance_review: "已付款", last_payment_registered_at: "2026-12-12T09:00:00" }, now), null);
+});
+
 test("a refused request is complete while its financial facts remain unpaid", () => {
   assert.ok(helpers, "payment status helpers should exist");
   assert.equal(helpers.requestPaymentStatus(refused), "拒绝付款");

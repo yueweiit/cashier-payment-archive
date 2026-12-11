@@ -3,7 +3,7 @@ import type { PaymentRequest } from "./api";
 type RequestPayment = Partial<PaymentRequest>;
 
 const ledgerFields = [
-  "finance_review", "payment_status", "payment_count", "paid_amount", "pending_amount", "actual_payment_date", "payer",
+  "finance_review", "payment_status", "payment_count", "paid_amount", "pending_amount", "actual_payment_date", "payer", "last_payment_registered_at",
 ] as const;
 
 export function withReviewedPaymentFields<T extends RequestPayment>(draft: T, latest: RequestPayment, original?: RequestPayment): T {
@@ -22,6 +22,20 @@ export function requestPaymentStatus(request: RequestPayment): string {
   if (requestIsPaymentRefused(request)) return "拒绝付款";
   if (request.dingtalk_payment_review_reason) return "付款待核对";
   return String(request.finance_review || request.payment_status || "未付款");
+}
+
+export function recentPaymentKind(request: RequestPayment, now = new Date()): "paid" | "partial" | null {
+  const registeredDay = request.last_payment_registered_at?.slice(0, 10);
+  if (!registeredDay) return null;
+  const hour = 60 * 60 * 1000;
+  const shanghaiTime = now.getTime() + 8 * hour;
+  const today = new Date(shanghaiTime).toISOString().slice(0, 10);
+  const firstDay = new Date(shanghaiTime - 6 * 24 * hour).toISOString().slice(0, 10);
+  if (registeredDay < firstDay || registeredDay > today) return null;
+  const status = requestPaymentStatus(request);
+  if (status === "已付款") return "paid";
+  if (status === "部分付款") return "partial";
+  return null;
 }
 
 export function requestIsPaymentRefused(request: RequestPayment): boolean {

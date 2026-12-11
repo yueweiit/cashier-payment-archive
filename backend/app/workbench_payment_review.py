@@ -13,6 +13,7 @@ from .db import erp_ownership_predicate
 from .dingtalk_import_state import PAID_REVIEW_PREFIX, import_period, payment_event_recorded
 from .dingtalk_payment_review import (
     ConfirmedWorkflowPayment, cashier_approval_passed, confirmed_workflow_payment, payment_review_event_signature,
+    suggested_workflow_payment, workflow_payment_evidence_key,
 )
 from .external_expenses import ALLOWED_APPROVAL_STATUSES, PROCESS_SOURCE_CODES, SOURCE_TABLES, approval_result_is_disallowed
 
@@ -90,6 +91,31 @@ def matching_payment_events(source, no, cached, live):
         if events:
             return events
     return [event for event in cached if event["process_instance_id"] == instance]
+
+
+def dingtalk_payment_draft(conn, request, source, workflows, payments):
+    number = request["dingding_id"].strip()
+    events = matching_payment_events(source, number, [], workflows)
+    if not events:
+        return None
+    workflow = workflows[0]
+    result = suggested_workflow_payment(events, approval_no=number, amount=request["amount"], currency=request["currency"],
+                                        remaining=request["pending_amount"], workflow=workflow, source=source)
+    if not result:
+        return None
+    amount, confirmation = result
+    key = confirmation.event.get("event_key")
+    evidence_key = workflow_payment_evidence_key(confirmation.event)
+    if (not key or sum(event.get("event_key") == key for event in events) != 1
+            or sum(workflow_payment_evidence_key(event) == evidence_key for event in events) != 1
+            or payment_event_recorded(conn, number, key, process_instance_id=workflow["process_instance_id"],
+                                      corp_id=workflow.get("corp_id"), evidence_key=evidence_key)):
+        return None
+    amount = float(amount)
+    if any(p["amount"] == amount and (not confirmation.payment_date or p["payment_date"] == confirmation.payment_date)
+           for p in payments):
+        return None
+    return amount, confirmation, evidence_key
 
 
 def _outside_import_period(row, source):
@@ -254,6 +280,6 @@ def confirmed_payment_candidates(conn, batch_id, workflows, *, include_prior_imp
         event_key = review.confirmation.event["event_key"]
         live = workflows[row["approval_no"]][0]
         if not payment_event_recorded(conn, row["approval_no"], event_key, process_instance_id=live["process_instance_id"],
-                                      corp_id=live.get("corp_id")):
+                                      corp_id=live.get("corp_id"), evidence_key=workflow_payment_evidence_key(review.confirmation.event)):
             candidates[request_id] = (row, review.confirmation)
     return candidates

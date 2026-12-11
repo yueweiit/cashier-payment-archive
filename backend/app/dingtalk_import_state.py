@@ -7,7 +7,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from .db import erp_ownership_predicate, now_iso, write_audit
-from .dingtalk_payment_review import cashier_approval_passed, confirmed_workflow_payment
+from .dingtalk_payment_review import cashier_approval_passed, confirmed_workflow_payment, workflow_payment_evidence_key
 from .external_expenses import (
     ALLOWED_APPROVAL_STATUSES, ALLOWED_SOURCE_TYPES, PROCESS_SOURCE_CODES, SOURCE_TABLES,
     approval_result_is_disallowed, dingtalk_auto_payment_mode, resolve_effective_dingtalk_approval,
@@ -227,7 +227,7 @@ def import_payment_evidence(conn, row: dict, workflow: dict, *, apply_payments: 
             or (data.get("raw_extra") or {}).get("external_source", {}).get("lookup_status") == "unmatched"):
         return paid, "钉钉已确认付款，付款日期或来源标识待核对"
     if payment_event_recorded(conn, row["approval_no"], key, process_instance_id=workflow["process_instance_id"],
-                              corp_id=workflow.get("corp_id")):
+                              corp_id=workflow.get("corp_id"), evidence_key=workflow_payment_evidence_key(paid.event)):
         return paid, "该审批已有自动付款登记记录，请核对此前流水"
     return paid, None if apply_payments else "钉钉已确认付款，当前未启用付款登记"
 
@@ -279,10 +279,15 @@ def resolve_import_issue(conn: sqlite3.Connection, source_type: str, source_id: 
 
 
 def payment_event_recorded(conn: sqlite3.Connection, approval_no: str, event_key: str, *,
-                           process_instance_id: str | None = None, corp_id: str | None = None) -> bool:
-    """Keep a prior full settlement final, including a finance reversal or a renamed workflow node."""
+                           process_instance_id: str | None = None, corp_id: str | None = None,
+                           evidence_key: str | None = None, exact: bool = False) -> bool:
+    """Keep previously used payment evidence tied to its original DingTalk instance."""
     receipts = conn.execute(
-        """SELECT json_extract(a.new_value_json, '$.event_key') AS event_key,
+        """WITH receipts AS (
+           SELECT a.action, json_extract(a.new_value_json, '$.event_key') AS event_key,
+                  json_extract(a.new_value_json, '$.approval_no') AS approval_no,
+                  json_extract(a.new_value_json, '$.payment_evidence_key') AS evidence_key,
+                  e.process_instance_id, e.activity_id, e.event_type, e.operator_id, e.event_time, e.comment,
                   COALESCE(json_extract(a.new_value_json, '$.process_instance_id'), e.process_instance_id,
                       CASE WHEN json_valid(p.raw_extra_json) THEN COALESCE(
                           json_extract(p.raw_extra_json, '$.external_source.process_instance_id'),
@@ -292,15 +297,23 @@ def payment_event_recorded(conn: sqlite3.Connection, approval_no: str, event_key
            FROM audit_logs a LEFT JOIN payment_requests p ON p.id = json_extract(a.new_value_json, '$.request_id')
            LEFT JOIN dingtalk_workflow_events e ON e.request_id = p.id
                AND e.event_key = json_extract(a.new_value_json, '$.event_key')
-           WHERE a.action = 'payment.auto_create_from_dingtalk' AND json_extract(a.new_value_json, '$.approval_no') = ?""",
-        (approval_no,),
+           WHERE a.action IN ('payment.auto_create_from_dingtalk', 'payment.create')
+           )
+           SELECT * FROM receipts WHERE approval_no=? OR (instance=? AND corp=?)""",
+        (approval_no, process_instance_id, corp_id),
     ).fetchall()
-    return any(
-        not (process_instance_id and r["instance"] and r["instance"] != process_instance_id)
-        and not (corp_id and r["corp"] and r["corp"] != corp_id)
-        and (r["event_key"] == event_key or bool(process_instance_id))
-        for r in receipts
-    )
+    for receipt in receipts:
+        if ((process_instance_id and receipt["instance"] and receipt["instance"] != process_instance_id)
+                or (corp_id and receipt["corp"] and receipt["corp"] != corp_id)):
+            continue
+        if receipt["event_key"] == event_key or (not exact and receipt["action"] == "payment.auto_create_from_dingtalk" and process_instance_id):
+            return True
+        recorded_key = receipt["evidence_key"]
+        if evidence_key and not recorded_key and receipt["process_instance_id"]:
+            recorded_key = workflow_payment_evidence_key(dict(receipt))
+        if evidence_key and recorded_key == evidence_key:
+            return True
+    return False
 
 
 def record_import_issue(

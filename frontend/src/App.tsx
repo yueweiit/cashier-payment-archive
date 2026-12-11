@@ -52,6 +52,7 @@ import {
   HistoricalCurrencyRestorePreview,
   MexicoCompanySheet,
   type DingtalkAutoImportIssue,
+  type DingtalkPaymentDraft,
   DingtalkWorkflow,
   EmployeeDepartmentImportResult,
   ExternalExpenseImportResult,
@@ -88,7 +89,7 @@ import { canDirectlyEditGridField, isErpLockedRequestField, normalizeCellValue, 
 import { AppNavigation, type AppTab, type AppWorkspace } from "./AppNavigation";
 import { CostCenterPage } from "./CostCenterPage";
 import { defaultDailyPayablesExportRange, shanghaiIsoDate, validateDailyPayablesExportRange } from "./dailyPayablesExport";
-import { matchesPaymentStatusFilter, paymentStatusCounts, requestCanAddPayment, requestIsCompleted, requestIsPaymentRefused, requestOutstandingAmount, requestPaymentStatus, requestReadyToPayAmount, withReviewedPaymentFields } from "./paymentStatus";
+import { matchesPaymentStatusFilter, paymentStatusCounts, recentPaymentKind, requestCanAddPayment, requestIsCompleted, requestIsPaymentRefused, requestOutstandingAmount, requestPaymentStatus, requestReadyToPayAmount, withReviewedPaymentFields } from "./paymentStatus";
 import { batchWorkbenchSheetOrder, canRenameWorkbenchSheet, moveToWorkbenchSheet, normalizeWorkbenchSheet, requestWorkbenchSheet, shouldResetWorkbenchSheets, withoutWorkbenchSheet, workbenchGridColumnOrder, workbenchGridColumnVisible, workbenchSheetTarget } from "./workbenchSheets";
 import { assignExternalExpenseGroup, externalExpenseImportPlan, externalExpenseRowKey, toggleExternalExpenseKeys } from "./externalExpenseGroups";
 import { requestEditorSheetChoices, selectRequestEditorSheet } from "./requestEditorSheets";
@@ -152,6 +153,7 @@ const calculatedRequestFields = new Set<keyof PaymentRequest>([
   "dingtalk_reviewed_at",
   "dingtalk_payment_review_reason",
   "dingtalk_payment_review_key",
+  "last_payment_registered_at",
   "business_unit",
   "paid_amount",
   "pending_amount",
@@ -4452,12 +4454,17 @@ function RequestPaymentButton({ row, onOpen }: {
 }) {
   const { t } = useLanguage();
   const status = requestPaymentStatus(row);
-  return <button type="button" className={`payment-detail-chip ${paymentStatusStyles[status] || ""}`.trim()} disabled={!row.id}
-    title={row.erp_payment_owner === "deeplinkerp" ? t("付款由 ERP 管理", "Pago gestionado en el ERP") : undefined}
+  const recent = recentPaymentKind(row);
+  const label = recent === "paid" ? t("近期已付款", "Pago reciente")
+    : recent === "partial" ? t("近期部分付款", "Pago parcial reciente") : t(status);
+  const title = row.erp_payment_owner === "deeplinkerp" ? t("付款由 ERP 管理", "Pago gestionado en el ERP")
+    : recent ? t("近 7 天有付款登记，点击查看明细", "Hay pagos registrados en los últimos 7 días. Ver detalles") : undefined;
+  return <button type="button" className={`payment-detail-chip ${paymentStatusStyles[status] || ""}${recent ? " recent" : ""}`.trim()} disabled={!row.id}
+    title={title}
     onClick={(event) => {
       event.stopPropagation();
       if (row.id) onOpen(row as PaymentRequest, "payments");
-    }}>{t(status)}</button>;
+    }}>{label}</button>;
 }
 
 function MobileRequestCardList({
@@ -5640,6 +5647,7 @@ function PaymentDetailsPanel({
   onRequestChanged: (request: PaymentRequest) => Promise<void> | void;
   onRefreshRequest?: () => Promise<PaymentRequest | undefined>;
 }) {
+  const { t } = useLanguage();
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [summary, setSummary] = useState<PaymentSummary>({
     amount: request.amount,
@@ -5653,21 +5661,35 @@ function PaymentDetailsPanel({
   const [paymentForm, setPaymentForm] = useState<PaymentRecordPayload>({ ...emptyPaymentForm, payment_account: request.payment_account || "" });
   const [editingPaymentId, setEditingPaymentId] = useState<number | null>(null);
   const [paymentFormOpen, setPaymentFormOpen] = useState(false);
+  const [paymentDraft, setPaymentDraft] = useState<DingtalkPaymentDraft | null>(null);
+  const [draftEvidenceKey, setDraftEvidenceKey] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const paymentFormRef = useRef<HTMLDivElement | null>(null);
+  const paymentFormOpened = useRef(false);
 
   async function loadPayments(signal?: AbortSignal) {
-    const result = await api.payments(batch.id, request.id, signal);
+    const suggestDingtalk = Boolean(signal && canManage && batch.status === "draft");
+    const result = await api.payments(batch.id, request.id, signal, suggestDingtalk);
     if (signal?.aborted) return;
     setPayments(result.payments);
     setSummary(result.summary);
+    if (suggestDingtalk) {
+      const draft = result.dingtalk_payment_draft || null;
+      setPaymentDraft(draft);
+      if (draft && !paymentFormOpened.current && requestCanAddPayment({ ...request, pending_amount: result.summary.pending_amount })) {
+        openNewPayment(draft);
+      }
+    }
   }
 
   useEffect(() => {
+    paymentFormOpened.current = false;
+    setPaymentDraft(null);
     setPaymentForm({ ...emptyPaymentForm, payment_account: request.payment_account || "" });
     setEditingPaymentId(null);
     setPaymentFormOpen(false);
+    setDraftEvidenceKey(undefined);
   }, [batch.id, request.id]);
 
   useEffect(() => {
@@ -5691,20 +5713,30 @@ function PaymentDetailsPanel({
     ? Math.min(100, Math.max(0, (Number(summary.paid_amount || 0) / Number(summary.amount || 0)) * 100))
     : 0;
 
-  function resetPaymentForm(closeForm = true) {
+  function resetPaymentForm() {
     setEditingPaymentId(null);
     setPaymentForm({ ...emptyPaymentForm, payment_account: request.payment_account || "" });
-    if (closeForm) setPaymentFormOpen(false);
+    setDraftEvidenceKey(undefined);
+    setPaymentFormOpen(false);
   }
 
-  function beginCreatePayment() {
-    if (!canAddPayment) return;
-    resetPaymentForm(false);
+  function openNewPayment(draft: DingtalkPaymentDraft | null) {
+    paymentFormOpened.current = true;
+    setEditingPaymentId(null);
+    setPaymentForm({ ...emptyPaymentForm, payment_account: request.payment_account || "",
+      amount: draft?.amount ?? 0, payment_date: draft?.payment_date || "", remark: draft?.remark || "" });
+    setDraftEvidenceKey(draft?.evidence_key);
     setError("");
     setPaymentFormOpen(true);
   }
 
+  function beginCreatePayment() {
+    if (canAddPayment) openNewPayment(paymentDraft);
+  }
+
   function beginEdit(payment: PaymentRecord) {
+    paymentFormOpened.current = true;
+    setDraftEvidenceKey(undefined);
     setEditingPaymentId(payment.id);
     setPaymentForm({
       amount: payment.amount,
@@ -5748,12 +5780,18 @@ function PaymentDetailsPanel({
             ...payload,
             expected_payment_version: Number(editingPayment?.version || 1),
           })
-        : await api.createPayment(batch.id, request.id, payload);
+        : await api.createPayment(batch.id, request.id, { ...payload, dingtalk_payment_evidence_key: draftEvidenceKey });
+      setPaymentDraft(null);
       resetPaymentForm();
       await loadPayments();
       await onRequestChanged(result.request);
     } catch (err) {
-      if (isApiError(err, "VERSION_CONFLICT")) {
+      if (isApiError(err, "DINGTALK_PAYMENT_DRAFT_CHANGED")) {
+        setPaymentDraft(null);
+        await onRefreshRequest?.();
+        await loadPayments();
+        setError(writeErrorMessage(err));
+      } else if (isApiError(err, "VERSION_CONFLICT")) {
         await onRefreshRequest?.();
         await loadPayments();
         setError(`${writeErrorMessage(err)}；已刷新最新金额，当前付款表单已保留，请重新确认`);
@@ -5925,7 +5963,10 @@ function PaymentDetailsPanel({
       {canManage && paymentFormOpen && (Boolean(editingPaymentId) || !requestIsPaymentRefused(request)) && (
         <div className="payment-entry-form" ref={paymentFormRef}>
           <div className="payment-form-title span-2">
-            <div><strong>{editingPaymentId ? "编辑付款" : "新增付款"}</strong><span>金额和付款日期为必填项</span></div>
+            <div><strong>{editingPaymentId ? "编辑付款" : "新增付款"}</strong>
+              <span>{draftEvidenceKey
+                ? t("已带入钉钉付款信息，核对后保存", "Datos de DingTalk cargados. Revísalos antes de guardar.")
+                : "金额和付款日期为必填项"}</span></div>
             <button className="ghost-button" type="button" onClick={() => resetPaymentForm()} disabled={busy}>取消</button>
           </div>
           <label>

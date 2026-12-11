@@ -1318,6 +1318,27 @@ textarea {
   background: #fff2cc;
 }
 
+.payment-detail-chip.recent {
+  max-width: 100%;
+  padding-inline: 8px;
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: normal;
+}
+
+.payment-detail-chip.recent.paid {
+  color: #fff;
+  background: #176b4d;
+  border-color: #176b4d;
+}
+
+.payment-detail-chip.recent.partial {
+  color: #513600;
+  background: #f3cd73;
+  border-color: #c18a26;
+}
+
 .summary-status.review,
 .payment-detail-chip.review {
   color: #704911;
