@@ -35,7 +35,7 @@ test("original form links open the desktop app or mobile AppLink without opening
   ]) {
     const OriginalLink = linkFor(device);
     assert.equal(OriginalLink({ workflowUrl: null, label: "原单" }), null);
-    for (const label of ["原单", "Original", "在钉钉中查看流程", "打开钉钉原单"]) {
+    for (const label of ["原单", "Original", "在钉钉中查看流程", "打开查看钉钉流程"]) {
       const link = OriginalLink({ workflowUrl: original, desktopUrl, label });
       assert.equal(link.type, "a");
       assert.equal(link.props.href, native ? desktopUrl : original);

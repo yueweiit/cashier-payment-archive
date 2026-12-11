@@ -5313,6 +5313,15 @@ function RequestEditor({
     { key: "workflow", label: `钉钉流程 ${workflow?.summary.total ?? 0}`, disabled: !form.id },
     { key: "attachments", label: `附件 ${attachments.length}`, disabled: !form.id },
   ];
+  const originalAction = original && <>
+    {original.status === "matched" && <DingtalkOriginalLink workflowUrl={original.workflow_url}
+      desktopUrl={original.workflow_desktop_url} className="primary-button request-original-link"
+      label={t("打开查看钉钉流程", "Abrir flujo en DingTalk")} />}
+    {original.status === "deleted" && <span>{t("钉钉原单已删除", "El original se eliminó de DingTalk")}</span>}
+    {original.status === "conflict" && <span>{t("原单对应关系待核对", "Original pendiente de verificación")}</span>}
+    {original.status === "unmatched" && <span>{t("暂无匹配的钉钉原单", "No se encontró el original en DingTalk")}</span>}
+    {original.status === "unavailable" && <span>{t("暂时无法查询原单", "Original temporalmente no disponible")}</span>}
+  </>;
 
   return (
     <div className="drawer">
@@ -5328,14 +5337,7 @@ function RequestEditor({
             </div>
             <span title={String(form.summary || "")}>{form.summary || "尚未填写摘要"}</span>
             <small className="request-editor-approval-reference">
-              <span>{form.dingding_id ? `钉钉单号：${form.dingding_id}` : "钉钉单号未填写"}</span>
-              {original?.status === "matched" && <DingtalkOriginalLink workflowUrl={original.workflow_url}
-                desktopUrl={original.workflow_desktop_url} className="request-original-link"
-                label={t("打开钉钉原单", "Abrir original en DingTalk")} />}
-              {original?.status === "deleted" && <span>{t("钉钉原单已删除", "El original se eliminó de DingTalk")}</span>}
-              {original?.status === "conflict" && <span>{t("原单对应关系待核对", "Original pendiente de verificación")}</span>}
-              {original?.status === "unmatched" && <span>{t("暂无匹配的钉钉原单", "No se encontró el original en DingTalk")}</span>}
-              {original?.status === "unavailable" && <span>{t("暂时无法查询原单", "Original temporalmente no disponible")}</span>}
+              {form.dingding_id ? `钉钉单号：${form.dingding_id}` : "钉钉单号未填写"}
             </small>
           </div>
           <button className="ghost-button" onClick={onCancel} type="button">关闭</button>
@@ -5361,8 +5363,12 @@ function RequestEditor({
           ))}
         </nav>
       </header>
+      <div className="request-editor-toolbar">
+        <DingtalkReviewControl batch={batch} record={reviewRecord} onReviewChanged={onReviewChanged}
+          showReview={user.role !== "business" || Boolean(reviewRecord.dingtalk_payment_review_reason)}
+          originalAction={originalAction} />
+      </div>
       <div className="request-editor-content">
-        {(user.role !== "business" || reviewRecord.dingtalk_payment_review_reason) && <DingtalkReviewControl batch={batch} record={reviewRecord} onReviewChanged={onReviewChanged} />}
         {erpOwned && <div className="editor-info-banner">付款由ERP管理，请在ERP维护付款及凭证。此处可查看历史和审批信息。</div>}
         {activeTab === "request" && (
           <div className="editor-tab-panel">

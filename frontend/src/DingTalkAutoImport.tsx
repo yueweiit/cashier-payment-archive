@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import {
   api, isApiError, type Batch, type DingtalkAutoImportSummary, type DingtalkAutoImportIssue,
@@ -249,15 +249,18 @@ function DingtalkPaymentReviewReason({ reason }: { reason: string }) {
   return <span className="payment-review-reason">{text}</span>;
 }
 
-export function DingtalkReviewControl({ batch, record, onReviewChanged }: {
+export function DingtalkReviewControl({ batch, record, onReviewChanged, showReview = true, originalAction }: {
   batch: Batch;
   record: Partial<PaymentRequest>;
   onReviewChanged?: (id: number, reviewedAt?: string) => Promise<void>;
+  showReview?: boolean;
+  originalAction?: ReactNode;
 }) {
   const { t } = useLanguage();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  if (!record.id || (!record.dingtalk_review_pending && !record.dingtalk_reviewed_at && !record.dingtalk_auto_import_day)) return null;
+  const hasReview = showReview && (record.dingtalk_review_pending || record.dingtalk_reviewed_at || record.dingtalk_auto_import_day);
+  if (!record.id || (!hasReview && !originalAction)) return null;
   const id = record.id;
   const holdReason = record.dingtalk_payment_review_reason;
   async function review() {
@@ -286,16 +289,19 @@ export function DingtalkReviewControl({ batch, record, onReviewChanged }: {
     }
   }
   return <div className="dingtalk-review-control">
-    <span>{t("财务核对", "Revisión financiera")}</span>
-    <strong role="status">{holdReason ? t("付款待核对")
-      : record.dingtalk_reviewed_at ? t(`已核对 · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`, `Revisada · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`)
-      : t("待核对", "Pendiente de revisión")}</strong>
-    {holdReason && <DingtalkPaymentReviewReason reason={holdReason} />}
-    {onReviewChanged && batch.status === "draft" && record.dingtalk_review_pending && <button type="button" className="ghost-button" disabled={saving || Boolean(holdReason && !record.dingtalk_payment_review_key)} onClick={review}>
-      {saving ? t("保存中", "Guardando") : holdReason
-        ? t("恢复待付款", "Reactivar pago pendiente")
-        : t("标为已核对", "Marcar como revisada")}
-    </button>}
-    {error && <span role="alert" className="error-text">{error}</span>}
+    {hasReview && <>
+      <span>{t("财务核对", "Revisión financiera")}</span>
+      <strong role="status">{holdReason ? t("付款待核对")
+        : record.dingtalk_reviewed_at ? t(`已核对 · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`, `Revisada · ${record.dingtalk_reviewed_at.replace("T", " ").slice(0, 16)}`)
+        : t("待核对", "Pendiente de revisión")}</strong>
+      {holdReason && <DingtalkPaymentReviewReason reason={holdReason} />}
+      {onReviewChanged && batch.status === "draft" && record.dingtalk_review_pending && <button type="button" className="ghost-button" disabled={saving || Boolean(holdReason && !record.dingtalk_payment_review_key)} onClick={review}>
+        {saving ? t("保存中", "Guardando") : holdReason
+          ? t("恢复待付款", "Reactivar pago pendiente")
+          : t("标为已核对", "Marcar como revisada")}
+      </button>}
+      {error && <span role="alert" className="error-text">{error}</span>}
+    </>}
+    {originalAction && <div className="dingtalk-review-original">{originalAction}</div>}
   </div>;
 }

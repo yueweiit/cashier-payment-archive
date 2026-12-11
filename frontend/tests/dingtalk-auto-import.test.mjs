@@ -152,13 +152,19 @@ test("the drawer explains the current payment hold even after an earlier import 
     id: 5, dingtalk_review_pending: true, dingtalk_reviewed_at: "2026-12-01", dingtalk_payment_review_key: "evidence",
     dingtalk_payment_review_reason: "评论金额与当前待付款金额不一致",
   };
-  const render = (row, status = "draft") => renderToStaticMarkup(createElement(LanguageProvider, null,
-    createElement(helpers.DingtalkReviewControl, { batch: { id: 1, status }, record: row, async onReviewChanged() {} })));
+  const render = (row, status = "draft", options = {}) => renderToStaticMarkup(createElement(LanguageProvider, null,
+    createElement(helpers.DingtalkReviewControl, { batch: { id: 1, status }, record: row, async onReviewChanged() {}, ...options })));
   assert.match(render(record), /评论金额与当前待付款金额不一致/);
   assert.match(render(record), />恢复待付款<\/button>/);
   assert.doesNotMatch(render(record), /已核对 ·/);
   assert.doesNotMatch(render(record, "archived"), /<button/);
   assert.match(render({ id: 6, dingtalk_review_pending: true }), /标为已核对/);
+  const originalAction = createElement("a", { href: "https://applink.dingtalk.com/" }, "打开查看钉钉流程");
+  assert.match(render(record, "draft", { originalAction }), /恢复待付款.*打开查看钉钉流程/);
+  const originalOnly = render(record, "draft", { originalAction, showReview: false });
+  assert.match(originalOnly, /打开查看钉钉流程/);
+  assert.doesNotMatch(originalOnly, /财务核对|恢复待付款/);
+  assert.match(render({ id: 6 }, "draft", { originalAction }), /打开查看钉钉流程/);
   assert.match(renderInLanguage("es", helpers.DingtalkReviewControl, {
     batch: { id: 1, status: "draft" }, record: { ...record, dingtalk_payment_review_reason: "钉钉审批评论确认本笔已付款，请核对银行流水" },
   }), /El comentario de DingTalk confirma el pago/);
