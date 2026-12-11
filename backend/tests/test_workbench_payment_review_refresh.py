@@ -34,6 +34,46 @@ def test_preexisting_comment_posts_once_and_keeps_the_source_event(client, monke
         assert event["comment"] == "已支付100元" and event["classification"] == "applied"
 
 
+def test_cashier_confirmed_amount_uses_the_linked_approval_currency(client, monkeypatch):
+    batch = client.post("/api/batches", json={"name": "出纳已支付"}).json()["batch"]["id"]
+    cases = {
+        "paid": ("CNY", "已支付100.00", True),
+        "different-amount": ("CNY", "已支付99.00", True),
+        "different-currency": ("USD", "已支付100.00", True),
+        "pending-cashier": ("CNY", "已支付100.00", False),
+    }
+    ids = {no: make_request(client, batch, no) for no in cases}
+    flows = {}
+    with db.connect() as conn:
+        for number, (currency, comment, approved) in cases.items():
+            conn.execute("""
+                UPDATE payment_requests SET raw_extra_json=json_set(raw_extra_json,
+                    '$.external_source.source_currency', ?, '$.external_source.currency_source', 'approval_currency')
+                WHERE id=?
+            """, (currency, ids[number]))
+            flow = workflow(number, process_instance_id=number, cashier_approved=approved)
+            flow["events"][0]["comment"] = comment
+            flows[number] = flow
+    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
+    monkeypatch.setattr(main, "fetch_dingtalk_workflows", lambda numbers, **kwargs: [flows[no] for no in numbers])
+    monkeypatch.setattr(main, "fetch_external_expense_metadata", lambda numbers: [
+        {"approval_no": no, "process_instance_id": no, "source_type": "operation", "source_id": str(ids[no]),
+         "approval_status": "RUNNING", "approval_result": "agree"} for no in numbers
+    ])
+    monkeypatch.setattr(main, "fetch_external_expense_attachments", lambda numbers: [])
+    base = f"/api/batches/{batch}"
+    for count in (1, 0):
+        result = client.post(base + "/external-expenses/sync-metadata")
+        assert result.is_success, result.text
+        assert result.json()["auto_payments"] == count
+    for number, request_id in ids.items():
+        details = client.get(f"{base}/requests/{request_id}/payments").json()
+        assert [p["amount"] for p in details["payments"]] == ([100.0] if number == "paid" else [])
+    with db.connect() as conn:
+        event, = conn.execute("SELECT comment FROM dingtalk_workflow_events WHERE payment_record_id IS NOT NULL")
+        assert event["comment"] == "已支付100.00"
+
+
 def test_only_current_unique_evidence_can_create_a_payment(client, monkeypatch):
     monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
     batch = client.post("/api/batches", json={"name": "核实付款"}).json()["batch"]["id"]

@@ -65,6 +65,7 @@ _REPORTED_AMOUNT = re.compile(
     r"(?:了)?(?:金额)?(?:为|是)?:?([=≠]|[+-]?\d)"
 )
 _UNQUALIFIED_AMOUNT = re.compile(rf"{_PAYMENT_VERB}(?:了)?[:：]?[+-]?\d")
+_CASHIER_PAYMENT_AMOUNT = re.compile(rf"已(?:经)?{_PAYMENT_VERB}(?:了)?:?(?P<amount>{_NUMBER})[。!]?")
 _UNCERTAIN = re.compile(r"[?？]|是否|尚未确认|假如|如(?:果|已|本|该)|若|(?:计划|预计|准备|拟|将要|将于|申请|同意).{0,10}(?:付|支付)|(?:请|待)确认(?:.*已)?")
 _COMBINED = re.compile(r"合并|合付|并付|一(?:并|起)(?:付|支付)")
 _LOCAL_CLOSE = re.compile(r"本(?:流程|单|审批单)([=≠])(?:货款|款项|费用)?(?:已)?(?:支付|付款)(?:完结|完成|完毕|结清)")
@@ -214,6 +215,7 @@ def payment_review_event_signature(events):
         specific = bool(_LOCAL_CLOSE.search(compact) or _COMBINED.search(note.comment))
         financial = bool(note.refused or note.pending or _CONTRADICTION.search(note.comment) or _INSTALMENT.search(note.comment)
                          or _REPORTED_AMOUNT.search(compact)
+                         or (note.trusted and _CASHIER_PAYMENT_AMOUNT.fullmatch(compact))
                          or (note.can_confirm and (specific or _simple_reason(note, kinds))))
         if financial or note.vouchers:
             items.append((str(note.event.get("event_time") or ""), note.comment if financial else "", note.trusted, note.payment_stage,
@@ -317,38 +319,51 @@ def _is_cashier_stage(name) -> bool:
     return _CASHIER_APPROVAL_STAGE.fullmatch(re.sub(r"\s+", "", text)) is not None
 
 
-def cashier_approval_passed(workflow: dict) -> bool:
+def _cashier_approval_events(workflow: dict) -> tuple[dict, ...]:
     instance = workflow.get("process_instance_id")
     if not instance:
-        return False
+        return ()
     completed = {}
     for task in workflow.get("task_results") or []:
         assignees = task.get("assignee_ids") or []
         if (len(assignees) == 1 and task.get("activity_id") and task.get("status") in {"COMPLETED", "FINISHED"}
                 and task.get("result") == "AGREE"):
             completed.setdefault(task["activity_id"], set()).add(assignees[0])
-    approved_activities = {
-        event["activity_id"] for event in (workflow.get("events") or [])
+    approvals = tuple(
+        event for event in (workflow.get("events") or [])
         if event.get("process_instance_id") == instance
         and event.get("event_type") == "EXECUTE_TASK_NORMAL"
         and event.get("result") == "AGREE"
         and event.get("operator_id") in completed.get(event.get("activity_id"), set())
         and _is_cashier_stage(event.get("stage_name"))
-    }
+    )
+    approved_activities = {event["activity_id"] for event in approvals}
     # A returned or restarted cashier task can coexist with an older approval in the timeline.
-    return bool(approved_activities) and not any(
+    if any(
         task.get("activity_id") in approved_activities or _is_cashier_stage(task.get("node_name"))
         for task in (workflow.get("current_tasks") or [])
-    )
+    ):
+        return ()
+    return approvals
 
 
-def confirmed_workflow_payment(events, *, approval_no, amount, currency, paid_amount=0) -> ConfirmedWorkflowPayment | None:
+def cashier_approval_passed(workflow: dict) -> bool:
+    return bool(_cashier_approval_events(workflow))
+
+
+def confirmed_workflow_payment(
+    events, *, approval_no, amount, currency, paid_amount=0, workflow=None, source=None,
+) -> ConfirmedWorkflowPayment | None:
     """Return the source confirming full payment of this unpaid request in its identified workflow."""
     target = (_decimal(amount), CURRENCY_ALIASES.get(str(currency or "").strip().upper()))
     approval_no = str(approval_no or "").strip()
     if not approval_no or target[0] is None or target[0] <= 0 or not target[1] or _decimal(paid_amount) != 0:
         return None
 
+    cashier_approvals = ()
+    if (workflow and source and source.get("source_currency") == target[1]
+            and source.get("currency_source") in {"approval_currency", "summary_text"}):
+        cashier_approvals = _cashier_approval_events(workflow)
     candidates = []
     settlements = []
     first_transfers = []
@@ -383,6 +398,10 @@ def confirmed_workflow_payment(events, *, approval_no, amount, currency, paid_am
             return None
         recurring |= bool(_INSTALMENT.search(comment))
         marked = _marked_comment(comment, target)
+        if note.trusted and any(note.event is approval for approval in cashier_approvals):
+            bare_payment = _CASHIER_PAYMENT_AMOUNT.fullmatch(re.sub(r"\s+", "", comment))
+            if bare_payment and _decimal(bare_payment["amount"]) == target[0]:
+                marked = "已支付="
         compact = re.sub(r"\s+", "", marked)
         # A stated actual amount can disprove full payment even when the author asks finance to check it.
         # An itemized combined transfer reconciles each approval and its total separately below.

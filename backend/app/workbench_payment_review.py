@@ -153,11 +153,13 @@ def payment_reviews(conn: sqlite3.Connection, batch_id=None, *, for_rollover=Fal
             fresh = (workflows or {}).get(no)
             events = matching_payment_events(source, no, cached.get(row["id"], []), fresh)
             if events:
-                payment = confirmed_workflow_payment(events, approval_no=no, amount=row["amount"], currency=row["currency"])
+                matched_workflow = fresh[0] if fresh and events is fresh[0].get("events") else None
+                payment = confirmed_workflow_payment(events, approval_no=no, amount=row["amount"], currency=row["currency"],
+                                                     workflow=matched_workflow, source=source)
                 if payment:
                     reason = payment.reason
-                    if (fresh and events is fresh[0].get("events") and source.get("lookup_status") != "unmatched"
-                            and cashier_approval_passed(fresh[0])
+                    if (matched_workflow and source.get("lookup_status") != "unmatched"
+                            and cashier_approval_passed(matched_workflow)
                             and payment.payment_date and payment.event.get("event_key")
                             and sum(e.get("event_key") == payment.event["event_key"] for e in events) == 1):
                         confirmation = payment

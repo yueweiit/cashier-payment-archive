@@ -218,7 +218,8 @@ def import_payment_evidence(conn, row: dict, workflow: dict, *, apply_payments: 
     events = workflow["events"]
     data = row["request_data"]
     paid = confirmed_workflow_payment(events, approval_no=row["approval_no"], amount=data.get("amount"),
-                                      currency=data.get("currency"))
+                                      currency=data.get("currency"), workflow=workflow,
+                                      source=(data.get("raw_extra") or {}).get("external_source"))
     if not paid:
         return None, None
     key = paid.event.get("event_key")
