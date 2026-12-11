@@ -11,6 +11,7 @@ WorkingDirectory=/www/wwwroot/cashier-payment-archive
 Environment=PYTHONUNBUFFERED=1
 Environment=PAYMENT_ATTACHMENT_STORAGE_DIR=/data/cashier-payment/storage
 EnvironmentFile=-/etc/cashier-payment-archive/sso.env
+EnvironmentFile=-/etc/cashier-payment-archive/dingtalk-import.env
 ExecStart=/www/wwwroot/cashier-payment-archive/.venv/bin/uvicorn backend.app.main:app --host 0.0.0.0 --port 8011 --workers 1 --no-access-log
 Restart=on-failure
 RestartSec=5

@@ -1,8 +1,9 @@
 [Unit]
-Description=Check DingTalk import readiness each morning
+Description=Check morning DingTalk imports and retry pending catch-ups
 
 [Timer]
 OnCalendar=*-*-* 08..11:15,35,55:00 Asia/Shanghai
+OnCalendar=*-*-* 00..07,12..23:15,35,55:00 Asia/Shanghai
 AccuracySec=1s
 Persistent=true
 

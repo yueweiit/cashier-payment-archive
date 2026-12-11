@@ -126,9 +126,11 @@ def expense(source_id, *, warnings=None, day=None):
     }
 
 
-def workflow(number, *, payment_comment="", **fields):
+def workflow(number, *, payment_comment="", cashier_approved=True, **fields):
     operations = [{
-        "type": "EXECUTE_TASK_NORMAL", "activityId": "finance", "showName": "财务审核",
+        "type": "EXECUTE_TASK_NORMAL",
+        "activityId": "cashier" if cashier_approved else "finance",
+        "showName": "CN 出纳Cajero" if cashier_approved else "财务审核",
         "userId": "cashier", "result": "AGREE", "date": "2026-12-04T08:00:00+08:00",
     }]
     if payment_comment:
@@ -136,6 +138,10 @@ def workflow(number, *, payment_comment="", **fields):
             "type": "ADD_REMARK", "userId": "cashier", "showName": "评论", "remark": payment_comment,
             "date": "2026-12-04T08:02:00+08:00",
         })
+    if cashier_approved:
+        fields.setdefault("tasks", [{
+            "taskId": "cashier-task", "activityId": "cashier", "status": "COMPLETED", "result": "AGREE", "userId": "cashier",
+        }])
     return parse_dingtalk_workflow_instance({
         "approval_no": number, "corp_id": "test-corp", "process_instance_id": f"instance-{number}",
         "process_code": "operation-template", "status": "RUNNING", "operation_records": operations, **fields,
@@ -150,6 +156,149 @@ def ready_expenses(monkeypatch, rows):
         return [row for row in rows if daily.row_key(row) in wanted]
 
     monkeypatch.setattr(daily, "fetch_external_expenses", refetch)
+
+
+def test_no_weekly_draft_keeps_orders_searchable_and_designation_backfills_once(workbench, monkeypatch):
+    now = datetime.now(SHANGHAI_TZ).replace(hour=11, minute=55)
+    today = now.date()
+    first = today - timedelta(days=5)
+    previous = draft(workbench, "上期草稿", today, start_offset=-12, end_offset=-6)
+    orders = [expense("missing-a", day=first), expense("missing-b", day=today)]
+    older = expense("older", day=first - timedelta(days=1))
+    ready_expenses(monkeypatch, [older, *orders])
+    waiting = daily.run_daily_import(now)
+    assert waiting["status"] == "waiting"
+    assert waiting["batch_id"] is None
+    summary = workbench.get("/api/dingtalk-auto-import")
+    assert summary.status_code == 200, summary.text
+    assert summary.json()["unassigned_count"] == 2
+    assert summary.json()["latest_run"]["status"] == "waiting"
+    listing = "/api/dingtalk-auto-import/unassigned"
+    assert {entry["approval_no"] for entry in workbench.get(listing).json()["requests"]} == {
+        item["approval_no"] for item in orders
+    }
+    assert [entry["approval_no"] for entry in workbench.get(listing, params={"approval_no": "DAILY-missing-a"}).json()["requests"]] == [
+        orders[0]["approval_no"]
+    ]
+    assert workbench.get(f"/api/batches/{previous['id']}/requests").json()["requests"] == []
+
+    target = draft(workbench, "下午指定的新一期", today, start_offset=-5)
+    url = f"/api/batches/{target['id']}/dingtalk-auto-import/target"
+    for added in (2, 0):
+        response = workbench.put(url)
+        assert response.status_code == 200, response.text
+        assert response.json()["catch_up"]["imported_count"] == added
+        assert workbench.get(listing).json()["requests"] == []
+    assert daily.run_daily_import(now)["imported_count"] == 0
+    requests = workbench.get(f"/api/batches/{target['id']}/requests").json()["requests"]
+    assert {row["dingding_id"] for row in requests} == {item["approval_no"] for item in orders}
+    assert len(requests) == 2
+
+
+def test_catch_up_retries_after_hours_and_preserves_the_daily_receipt(workbench, monkeypatch):
+    now = datetime.now(SHANGHAI_TZ).replace(hour=16, minute=15)
+    batch = draft(workbench, "下午才指定的草稿", now.date())
+    item = expense("retry", day=now.date())
+    ready_expenses(monkeypatch, [item])
+    def unreachable(**query):
+        raise ExternalExpenseError("中间表暂不可读")
+    monkeypatch.setattr(daily, "preview_external_expenses", unreachable)
+    with db.connect() as conn:
+        conn.execute(
+            """INSERT INTO dingtalk_import_runs(run_day, batch_id, status, started_at, finished_at)
+               VALUES (?, ?, 'succeeded', ?, ?)""",
+            (now.date().isoformat(), batch["id"], now.isoformat(), now.isoformat()),
+        )
+    url = f"/api/batches/{batch['id']}/dingtalk-auto-import"
+    response = workbench.put(url + "/target")
+    assert response.json()["catch_up"]["status"] == "failed"
+    ready_expenses(monkeypatch, [item])
+    result = daily.run_daily_import(now, catch_up_only=True)
+    assert result["status"] == "succeeded" and result["imported_count"] == 1
+    assert daily.run_daily_import(now, catch_up_only=True)["status"] == "outside_morning_window"
+    with db.connect() as conn:
+        assert conn.execute("SELECT imported_count FROM dingtalk_import_runs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM payment_requests").fetchone()[0] == 1
+
+
+def test_catch_up_keeps_waiting_for_sources_that_are_not_ready(workbench, monkeypatch):
+    now = datetime.now(SHANGHAI_TZ)
+    batch = draft(workbench, "分批更新的来源", now.date())
+    operation, purchase = [expense(key, day=now.date()) for key in ("ready", "later")]
+    purchase["source_type"] = "purchase"
+    purchase["request_data"]["raw_extra"]["external_source"]["source_type"] = "purchase"
+    ready_expenses(monkeypatch, [operation, purchase])
+    ready = dict.fromkeys(daily.ALLOWED_SOURCE_TYPES, True)
+    ready["purchase"] = False
+    monkeypatch.setattr(daily, "readiness_by_source", lambda day: ready)
+    result = workbench.put(f"/api/batches/{batch['id']}/dingtalk-auto-import/target").json()["catch_up"]
+    assert (result["status"], result["imported_count"]) == ("waiting", 1)
+    assert "采购支出" in result["message"]
+    ready["purchase"] = True
+    result = daily.run_daily_import(now, catch_up_only=True)
+    assert (result["status"], result["imported_count"]) == ("succeeded", 2)
+    assert result["duplicate_count"] == 0
+    rows = workbench.get(f"/api/batches/{batch['id']}/requests").json()["requests"]
+    assert {row["dingding_id"] for row in rows} == {"DAILY-ready", "DAILY-later"}
+
+
+def test_last_morning_run_finishes_catch_up_and_still_checks_existing_payments(workbench, monkeypatch):
+    now = datetime.now(SHANGHAI_TZ).replace(hour=11, minute=55)
+    class ImportClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    monkeypatch.setattr(daily, "datetime", ImportClock)
+    monkeypatch.setattr("sys.argv", ["scheduled_dingtalk_import"])
+    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
+    batch = draft(workbench, "上午最后补导", now.date())
+    existing = expense("current", day=now.date())
+    number = existing["approval_no"]
+    existing["request_data"]["raw_extra"]["external_source"]["workflow_process_instance_id"] = f"instance-{number}"
+    assert workbench.post(f"/api/batches/{batch['id']}/requests", json=existing["request_data"]).is_success
+    ready_expenses(monkeypatch, [])
+    with db.connect() as conn:
+        daily.save_import_catch_up(conn, {"batch_id": batch["id"], "status": "waiting", "requested_at": now.isoformat()})
+    monkeypatch.setattr(daily, "fetch_dingtalk_workflows", lambda numbers, **kwargs: [
+        workflow(no, payment_comment="已支付100元") for no in numbers
+    ])
+    assert daily.main() == 0
+    with db.connect() as conn:
+        assert conn.execute("SELECT status FROM dingtalk_import_runs").fetchone()[0] == "succeeded"
+        assert conn.execute("SELECT amount FROM payment_records").fetchone()[0] == 100
+
+
+def test_approved_cashier_is_required_to_automatically_book_a_new_request(workbench, monkeypatch):
+    now = datetime.now(SHANGHAI_TZ).replace(hour=8, minute=15)
+    batch = draft(workbench, "待出纳审批", now.date())
+    monkeypatch.setenv("DINGTALK_AUTO_PAYMENT_MODE", "apply")
+    payable = expense("pending-cashier", day=now.date())
+    ready_expenses(monkeypatch, [payable])
+    number = payable["approval_no"]
+    flow = workflow(number, payment_comment="已支付100元", cashier_approved=False, tasks=[{
+        "activityId": "cashier", "status": "RUNNING", "activityName": "CN 出纳Cajero",
+    }])
+    monkeypatch.setattr(daily, "fetch_dingtalk_workflows", lambda numbers, **kwargs: [flow])
+    result = daily.run_daily_import(now)
+    assert result["imported_count"] == 1
+    with db.connect() as conn:
+        row = conn.execute("SELECT id,paid_amount FROM payment_requests WHERE dingding_id=?", (number,)).fetchone()
+        assert row["paid_amount"] == 0
+        request_id = row["id"]
+        assert not main.reconcile_confirmed_workflow_payments(conn, batch["id"], {number: [flow]})
+
+    flow["current_tasks"] = []
+    flow["events"].append({**flow["events"][0], "event_key": "cashier-approved",
+        "activity_id": "cashier", "stage_name": "CN 出纳Cajero"})
+    with db.connect() as conn:
+        assert not main.reconcile_confirmed_workflow_payments(conn, batch["id"], {number: [flow]})
+        flow["task_results"].append({
+            "activity_id": "cashier", "status": "COMPLETED", "result": "AGREE", "assignee_ids": ["cashier"],
+        })
+        assert set(main.reconcile_confirmed_workflow_payments(conn, batch["id"], {number: [flow]})) == {request_id}
+        assert not main.reconcile_confirmed_workflow_payments(conn, batch["id"], {number: [flow]})
+        payment, = conn.execute("SELECT amount FROM payment_records WHERE request_id=?", (request_id,))
+        assert payment["amount"] == 100
 
 
 def test_daily_import_is_idempotent_and_preserves_finance_review(workbench, monkeypatch):

@@ -11,7 +11,9 @@ import sqlite3
 
 from .db import erp_ownership_predicate
 from .dingtalk_import_state import PAID_REVIEW_PREFIX, import_period, payment_event_recorded
-from .dingtalk_payment_review import ConfirmedWorkflowPayment, confirmed_workflow_payment, payment_review_event_signature
+from .dingtalk_payment_review import (
+    ConfirmedWorkflowPayment, cashier_approval_passed, confirmed_workflow_payment, payment_review_event_signature,
+)
 from .external_expenses import ALLOWED_APPROVAL_STATUSES, PROCESS_SOURCE_CODES, SOURCE_TABLES, approval_result_is_disallowed
 
 
@@ -155,6 +157,7 @@ def payment_reviews(conn: sqlite3.Connection, batch_id=None, *, for_rollover=Fal
                 if payment:
                     reason = payment.reason
                     if (fresh and events is fresh[0].get("events") and source.get("lookup_status") != "unmatched"
+                            and cashier_approval_passed(fresh[0])
                             and payment.payment_date and payment.event.get("event_key")
                             and sum(e.get("event_key") == payment.event["event_key"] for e in events) == 1):
                         confirmation = payment

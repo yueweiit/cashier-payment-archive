@@ -940,6 +940,14 @@ def ensure_dingtalk_import_tables(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_dingtalk_import_open_issues
         ON dingtalk_import_issues(first_seen_day, source_type, source_id)
         WHERE resolved_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS dingtalk_unassigned_requests (
+            source_type TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            approval_no TEXT NOT NULL,
+            application_date TEXT NOT NULL,
+            PRIMARY KEY (source_type, source_id)
+        );
         """
     )
 

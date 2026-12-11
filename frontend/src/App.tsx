@@ -78,7 +78,10 @@ import {
 } from "./api";
 import { Login } from "./Login";
 import { Modal } from "./Modal";
-import { DingtalkAutoImportPanel, DingtalkReviewControl, matchesDingtalkImportFilter, useDingtalkImportSummary, type DingtalkImportFilter } from "./DingTalkAutoImport";
+import {
+  DingtalkAutoImportPanel, DingtalkReviewControl, DingtalkUnassignedButton,
+  matchesDingtalkImportFilter, useDingtalkImportSummary, type DingtalkImportFilter,
+} from "./DingTalkAutoImport";
 import { currentLanguage, importIssueReasons, LanguageProvider, useLanguage } from "./i18n";
 import { buildDirtyGridPayload, sameSheetOrder } from "./gridSave";
 import { canDirectlyEditGridField, isErpLockedRequestField, normalizeCellValue, parseClipboardTable } from "./gridClipboard";
@@ -2333,7 +2336,7 @@ function Workspace({
   const { language, t } = useLanguage();
   const isSmallScreen = useSmallScreen();
   const [gridRows, setGridRows] = useState<GridRow[]>([]);
-  const importSummary = useDingtalkImportSummary(user.role === "business" || user.permission_preview ? undefined : selectedBatch?.id, refreshToken);
+  const importSummary = useDingtalkImportSummary(user.role === "business" || user.permission_preview ? undefined : selectedBatch?.id ?? null, refreshToken);
   const [importFilter, setImportFilter] = useState<{ batchId: number; filter: DingtalkImportFilter } | null>(null);
   const autoFilter = importFilter && importFilter.batchId === selectedBatch?.id ? importFilter.filter : "all";
   const latestImportDay = importSummary.summary?.latest_import_day;
@@ -3181,10 +3184,13 @@ function Workspace({
           <h2>还没有批次</h2>
           <p>{canManageBatchOperations ? "先创建一个本周草稿，再开始录入或从 Excel 导入。" : "当前还没有可查看的批次，请联系管理员。"}</p>
           {canManageBatchOperations && (
-            <button className="primary-button" type="button" onClick={() => setBatchCreation("blank")}>
-              <Plus size={16} />
-              新建批次
-            </button>
+            <>
+              <button className="primary-button" type="button" onClick={() => setBatchCreation("blank")}>
+                <Plus size={16} />
+                新建批次
+              </button>
+              <DingtalkUnassignedButton count={importSummary.summary?.unassigned_count} />
+            </>
           )}
         </section>
         {batchCreation === "blank" && (

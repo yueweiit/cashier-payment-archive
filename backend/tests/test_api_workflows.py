@@ -6014,6 +6014,9 @@ def test_dingtalk_workflow_sync_creates_idempotent_remaining_payment(monkeypatch
             "result": "agree",
             "title": "测试审批",
             "events": events,
+            "task_results": [
+                {"activity_id": "cashier-node", "status": "COMPLETED", "result": "AGREE", "assignee_ids": ["finance-user"]}
+            ] if any(event["event_key"] == "cashier-agree" for event in events) else [],
         }],
     )
     monkeypatch.setattr(main_module, "fetch_external_expense_attachments", lambda approval_nos: [])
@@ -6031,10 +6034,23 @@ def test_dingtalk_workflow_sync_creates_idempotent_remaining_payment(monkeypatch
         )
         assert manual_payment.status_code == 200
 
+        before_cashier = client.post(f"/api/batches/{batch['id']}/external-expenses/sync-metadata")
+        assert before_cashier.status_code == 200
+        assert before_cashier.json()["auto_payments"] == 0
+        ledger = client.get(f"/api/batches/{batch['id']}/requests/{request['id']}/payments").json()
+        manual, = ledger["payments"]
+        assert manual["amount"] == 40 and ledger["summary"]["pending_amount"] == 60
+        events.append({
+            **events[0],
+            "event_key": "cashier-agree",
+            "activity_id": "cashier-node",
+            "stage_name": "CN 出纳Cajero",
+            "event_time": "2026-07-27T18:03:00+08:00",
+        })
         synced = client.post(f"/api/batches/{batch['id']}/external-expenses/sync-metadata")
         assert synced.status_code == 200
         result = synced.json()
-        assert result["workflow_events"] == 4
+        assert result["workflow_events"] == 5
         assert result["payment_candidates"] == 1
         assert result["auto_payments"] == 1
         assert result["review_required"] == 1
@@ -6067,8 +6083,8 @@ def test_dingtalk_workflow_sync_creates_idempotent_remaining_payment(monkeypatch
         assert workflow.status_code == 200
         workflow_payload = workflow.json()
         assert workflow_payload["summary"] == {
-            "total": 4,
-            "active": 4,
+            "total": 5,
+            "active": 5,
             "applied": 1,
             "review_required": 1,
         }

@@ -572,9 +572,12 @@ def test_automatic_dingtalk_payment_skips_claimed_roots_but_keeps_approval_cache
     monkeypatch.setattr(main, 'fetch_external_expense_metadata', lambda approval_nos: source_metadata)
     monkeypatch.setattr(main, 'fetch_dingtalk_workflows', lambda approval_nos, **kwargs: [
         {'approval_no': source['approval_no'], 'process_instance_id': source['process_instance_id'],
-         'status': 'COMPLETED', 'result': 'agree', 'events': [
-             {'event_key': 'new-paid-' + source['record_id'], 'process_instance_id': source['process_instance_id'],
-              'stage_name': '财务审批', 'operator_name': '测试财务', 'event_time': '2026-01-20',
+         'status': 'COMPLETED', 'result': 'agree',
+         'task_results': [{'activity_id': 'cashier', 'status': 'COMPLETED', 'result': 'AGREE', 'assignee_ids': ['cashier']}],
+         'events': [
+             {'event_key': 'new-paid-' + source['record_id'], 'process_instance_id': source['process_instance_id'], 'activity_id': 'cashier',
+              'stage_name': 'CN 出纳Cajero', 'operator_id': 'cashier', 'operator_name': '测试财务',
+              'event_type': 'EXECUTE_TASK_NORMAL', 'result': 'AGREE', 'event_time': '2026-01-20',
               'trusted_finance': True, 'comment': '付款完成', 'current': True}]} for source in source_metadata])
     result = main._sync_external_expense_metadata_blocking(101, 0, {
         'id': 1, 'role': 'admin', 'username': 'fake-admin'}, include_attachments=False)

@@ -16,9 +16,11 @@ from fastapi import HTTPException
 from .batch_operations import BatchOperationLease
 from .db import connect
 from .dingtalk_import_state import (
-    INACTIVE_WORKFLOW, PAID_REVIEW_PREFIX, SHANGHAI_TZ, current_import_issues, daily_import_batch, daily_import_period,
+    INACTIVE_WORKFLOW, PAID_REVIEW_PREFIX, SHANGHAI_TZ, WAITING_FOR_BATCH, clear_unassigned_imports,
+    current_import_issues, daily_import_batch, daily_import_period,
     designate_daily_import_batch, erp_owns_import, import_payment_evidence, payment_event_recorded, record_import_issue,
-    resolve_import_issue, review_workflow, source_process_codes, tracked_import_issues,
+    import_catch_up, resolve_import_issue, review_workflow, save_import_catch_up, source_process_codes, tracked_import_issues,
+    unassigned_import_period,
 )
 from .external_expenses import (
     ALLOWED_APPROVAL_STATUSES, ALLOWED_SOURCE_TYPES, PROCESS_SOURCE_CODES, SOURCE_LABELS,
@@ -113,7 +115,8 @@ def find_candidates(
         preview = preview_external_expenses(
             date_from=start, date_to=end, source_types=sources, include_applicant_options=False,
         )
-        wanted.update(row_key(row) for row in preview["rows"] if in_period(row.get("application_date")))
+        wanted.update(row_key(row) for row in preview["rows"]
+                      if row["source_type"] in sources and in_period(row.get("application_date")))
     keys = sorted(wanted)
     active_rows = []
     moved_issues = []
@@ -227,24 +230,42 @@ def save_run(conn, result: dict) -> dict:
     return dict(conn.execute("SELECT * FROM dingtalk_import_runs WHERE run_day = ?", (result["run_day"],)).fetchone())
 
 
-def run_daily_import(at: datetime, *, dry_run: bool = False, retry_issues_only: bool = False) -> dict[str, Any]:
+def run_daily_import(
+    at: datetime, *, dry_run: bool = False, retry_issues_only: bool = False, catch_up_batch_id: int | None = None,
+    catch_up_only: bool = False, allow_catch_up: bool = True,
+) -> dict[str, Any]:
     local = at.astimezone(SHANGHAI_TZ)
     day = local.date()
     day_text = day.isoformat()
     with connect() as conn:
         existing = conn.execute("SELECT * FROM dingtalk_import_runs WHERE run_day = ?", (day_text,)).fetchone()
-        if existing and existing["status"] == "succeeded" and not (dry_run or retry_issues_only):
-            return dict(existing)
         batch = daily_import_batch(conn, day)
+        queued = import_catch_up(conn) if batch and allow_catch_up and not (dry_run or retry_issues_only) else None
+        catch_up = queued if queued and queued["batch_id"] == batch["id"] and queued["status"] != "succeeded" else None
+        if catch_up_only and not catch_up:
+            return {"status": "outside_morning_window"}
+        if (batch and existing and existing["status"] == "succeeded"
+                and not (dry_run or retry_issues_only or catch_up or catch_up_batch_id)):
+            return dict(existing)
         if batch is not None:
             period = daily_import_period(conn, batch, day)
             pending = current_import_issues(conn, *period)
+        else:
+            period = unassigned_import_period(conn, day)
+            pending = []
 
     result = {
         "run_day": day_text, "batch_id": batch["id"] if batch else None, "started_at": local.isoformat(),
         "finished_at": "", "status": "failed", "imported_count": 0, "duplicate_count": 0, "issue_count": 0,
         "processed_sources_json": "[]", "message": None,
     }
+    scanned = set()
+    if catch_up:
+        for field in ("imported_count", "duplicate_count", "issue_count"):
+            result[field] = int(catch_up.get(field) or 0)
+        if catch_up.get("run_day") == day_text:
+            scanned = set(json.loads(catch_up["processed_sources_json"]))
+            result["processed_sources_json"] = catch_up["processed_sources_json"]
 
     def finish(conn=None):
         result["finished_at"] = datetime.now(SHANGHAI_TZ).isoformat()
@@ -253,22 +274,60 @@ def run_daily_import(at: datetime, *, dry_run: bool = False, retry_issues_only: 
         if retry_issues_only:
             # The original daily receipt is immutable; the batch operation records this targeted retry.
             return {**result, "retry_issues_only": True}
-        if conn is not None:
-            return save_run(conn, result)
-        with connect() as status_conn:
-            return save_run(status_conn, result)
+        if conn is None:
+            with connect() as status_conn:
+                status_conn.execute("BEGIN IMMEDIATE")
+                return finish(status_conn)
+        if catch_up:
+            receipt = {**result, "requested_at": catch_up["requested_at"]}
+            latest = import_catch_up(conn)
+            if latest == catch_up:
+                save_import_catch_up(conn, receipt)
+            return receipt
+        return save_run(conn, result)
 
-    if batch is None:
-        result["message"] = "请在工作台指定一个当前周草稿作为自动导入批次"
-        return finish()
+    if catch_up_batch_id is not None and (not batch or batch["id"] != catch_up_batch_id or not catch_up):
+        return {**result, "message": "自动导入目标批次已变更，请刷新后查看"}
+    if batch is None and retry_issues_only:
+        return {**result, "message": "请在工作台指定一个当前周草稿作为自动导入批次"}
     wanted_sources = [s for s in ALLOWED_SOURCE_TYPES if not retry_issues_only or any(r["source_type"] == s for r in pending)]
     if not wanted_sources:
         result.update(status="succeeded")
         return finish()
     ready = readiness_by_source(day)
-    sources = [source for source in wanted_sources if ready.get(source)]
-    waiting = "、".join(SOURCE_LABELS[source] for source in wanted_sources if source not in sources)
-    if waiting and local.time() < LAST_ATTEMPT:
+    sources = [source for source in wanted_sources if source not in scanned and ready.get(source)]
+    waiting = "、".join(SOURCE_LABELS[source] for source in wanted_sources if source not in scanned and not ready.get(source))
+    if batch is None:
+        if existing and existing["batch_id"] is None and existing["status"] != "succeeded":
+            scanned = set(json.loads(existing["processed_sources_json"]))
+        to_scan = [source for source in sources if source not in scanned or dry_run]
+        result.update(status="waiting", message=WAITING_FOR_BATCH if sources or scanned else "等待钉钉中间表完成更新",
+                      processed_sources_json=json.dumps(sorted(scanned)))
+        if not to_scan:
+            return finish()
+        try:
+            rows, _, _ = find_candidates(*period, to_scan, [], retry_issues_only=False)
+            if dry_run:
+                return finish()
+            with connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if daily_import_batch(conn, day) is None:
+                    requests = load_external_expense_preview_rows(conn, rows)
+                    clear_unassigned_imports(conn, *period, to_scan)
+                    conn.executemany(
+                        """INSERT INTO dingtalk_unassigned_requests(source_type, source_id, approval_no, application_date)
+                           VALUES (?, ?, ?, ?) ON CONFLICT(source_type, source_id) DO UPDATE SET
+                           approval_no=excluded.approval_no, application_date=excluded.application_date""",
+                        [(row["source_type"], str(row["source_id"]), row["approval_no"], row["application_date"])
+                         for row in requests if row["importable"]],
+                    )
+                    result["processed_sources_json"] = json.dumps(sorted(scanned | set(to_scan)))
+                return finish(conn)
+        except (ExternalExpenseError, sqlite3.Error):
+            LOGGER.exception("暂时无法读取待归批请款")
+            result.update(status="failed", message="暂时无法读取待归批请款")
+            return finish()
+    if waiting and (not sources if catch_up else local.time() < LAST_ATTEMPT):
         result.update(status="waiting", message=f"等待钉钉中间表完成更新（{waiting}）")
         return finish()
     if not sources:
@@ -276,12 +335,13 @@ def run_daily_import(at: datetime, *, dry_run: bool = False, retry_issues_only: 
         return finish()
     if waiting:
         result["message"] = f"待下次同步补查的来源（{waiting}）"
+    before_import = result.copy()
     try:
         rows, missing_issues, moved_issues = find_candidates(*period, sources, pending, retry_issues_only=retry_issues_only)
         with connect() as conn:
             preview = load_external_expense_preview_rows(conn, rows)
             numbers = {r["approval_no"] for r in preview if r["approval_no"] and not r["duplicate"]}
-            if not retry_issues_only:
+            if not retry_issues_only and not catch_up:
                 numbers.update(workbench.dingtalk_payable_numbers(conn, batch["id"]))
         workflows = defaultdict(list)
         if numbers:
@@ -296,7 +356,7 @@ def run_daily_import(at: datetime, *, dry_run: bool = False, retry_issues_only: 
         with BatchOperationLease(batch["id"], "external-expense-import", None) as operation, connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current_run = conn.execute("SELECT * FROM dingtalk_import_runs WHERE run_day = ?", (day_text,)).fetchone()
-            if current_run and current_run["status"] == "succeeded" and not retry_issues_only:
+            if current_run and current_run["status"] == "succeeded" and not (retry_issues_only or catch_up):
                 saved = dict(current_run)
                 operation.set_result(saved)
                 return saved
@@ -304,6 +364,15 @@ def run_daily_import(at: datetime, *, dry_run: bool = False, retry_issues_only: 
             if (not target or target["id"] != batch["id"] or target["version"] != batch["version"]
                     or daily_import_period(conn, target, day) != period):
                 raise HTTPException(status_code=409, detail="导入期间当前周批次有更新，将重新检查")
+            if catch_up:
+                queued = import_catch_up(conn)
+                if not queued or queued["requested_at"] != catch_up["requested_at"]:
+                    raise HTTPException(status_code=409, detail="自动导入目标批次已变更，请刷新后查看")
+                if queued["status"] == "succeeded":
+                    operation.set_result(queued)
+                    return queued
+                if queued != catch_up:
+                    raise HTTPException(status_code=409, detail="本批次补导进度已更新，系统将继续补导")
             if retry_issues_only:
                 pending_keys = {row_key(r) for r in current_import_issues(conn, *period)}
                 rows = [row for row in rows if row_key(row) in pending_keys]
@@ -338,20 +407,24 @@ def run_daily_import(at: datetime, *, dry_run: bool = False, retry_issues_only: 
                 raise HTTPException(status_code=409, detail="新增请款未能同时登记已确认的钉钉付款，本次导入已回退")
             if not retry_issues_only:
                 designate_daily_import_batch(conn, target["id"], None)
+                clear_unassigned_imports(conn, *period, sources)
             result.update(
-                status="succeeded", imported_count=imported["imported_rows"],
-                duplicate_count=len(candidates.duplicates) + imported["duplicate_rows"],
-                issue_count=len(candidates.issues) + imported["invalid_rows"], processed_sources_json=json.dumps(sources),
+                status="waiting" if catch_up and waiting else "succeeded",
+                imported_count=result["imported_count"] + imported["imported_rows"],
+                duplicate_count=result["duplicate_count"] + len(candidates.duplicates) + imported["duplicate_rows"],
+                issue_count=result["issue_count"] + len(candidates.issues) + imported["invalid_rows"],
+                processed_sources_json=json.dumps([source for source in ALLOWED_SOURCE_TYPES if source in scanned or source in sources]),
             )
             saved = finish(conn)
             operation.set_result(saved)
         return saved
     except (ExternalExpenseError, HTTPException) as exc:
-        result.update(status="failed", message=str(exc.detail) if isinstance(exc, HTTPException) else str(exc))
+        message = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        result = {**before_import, "status": "failed", "message": message.get("message") if isinstance(message, dict) else str(message)}
         return finish()
     except sqlite3.Error:
         LOGGER.exception("自动导入无法完成")
-        result.update(status="failed", message="保存自动导入结果时数据库出错")
+        result = {**before_import, "status": "failed", "message": "保存自动导入结果时数据库出错"}
         return finish()
 
 
@@ -361,10 +434,17 @@ def main() -> int:
     parser.add_argument("--retry-issues", action="store_true", help="仅重新检查本期尚未导入的异常来源")
     args = parser.parse_args()
     now = datetime.now(SHANGHAI_TZ)
-    if not args.dry_run and not args.retry_issues and not FIRST_ATTEMPT <= now.time() < time(12, 15):
-        print(json.dumps({"status": "outside_morning_window"}))
-        return 0
-    result = run_daily_import(now, dry_run=args.dry_run, retry_issues_only=args.retry_issues)
+    outside_morning = not FIRST_ATTEMPT <= now.time() < time(12, 15)
+    result = run_daily_import(
+        now, dry_run=args.dry_run, retry_issues_only=args.retry_issues,
+        catch_up_only=outside_morning and not (args.dry_run or args.retry_issues),
+    )
+    if (not outside_morning and result.get("requested_at")
+            and (result["status"] == "succeeded" or now.time() >= LAST_ATTEMPT)):
+        # Keep the regular approval and payment review for existing requests, even
+        # if the last morning run had to finish a catch-up first.
+        catch_up = result
+        result = {**run_daily_import(now, allow_catch_up=False), "catch_up": catch_up}
     print(json.dumps(result, ensure_ascii=False))
     return int(result["status"] == "failed")
 

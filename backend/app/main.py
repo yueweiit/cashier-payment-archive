@@ -67,12 +67,12 @@ from .workbench_payment_review import (
     REVIEW_ACTION, PaymentReview, confirmed_payment_candidates, dingtalk_payable_numbers,
     matching_payment_events, payment_reviews, prepare_payment_reviews, prior_period_auto_imports,
 )
-from .dingtalk_payment_review import confirmed_remaining_payment
+from .dingtalk_payment_review import cashier_approval_passed, confirmed_remaining_payment
 from .dingtalk_import_state import (
-    PAID_REVIEW_PREFIX, application_date_sql, current_import_issues, daily_import_batch, daily_import_period,
+    PAID_REVIEW_PREFIX, SHANGHAI_TZ, application_date_sql, current_import_issues, daily_import_batch, daily_import_period,
     daily_import_summary, designate_daily_import_batch, erp_owns_import, import_payment_evidence, imported_source_map,
-    linked_dingtalk_workflow_instance, payment_event_recorded, record_import_review, resolve_import_issue,
-    review_workflow, shanghai_today, tracked_import_issues,
+    linked_dingtalk_workflow_instance, list_unassigned_imports, payment_event_recorded, record_import_review,
+    resolve_import_issue, review_workflow, save_import_catch_up, shanghai_today, tracked_import_issues,
 )
 from .excel_io import (
     CORE_FIELDS,
@@ -2108,10 +2108,27 @@ def get_daily_import_summary(
         return daily_import_summary(conn, batch_id, shanghai_today())
 
 
+@app.get("/api/dingtalk-auto-import")
+def get_auto_import_overview(user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES))) -> Dict[str, Any]:
+    with connect() as conn:
+        return daily_import_summary(conn, None, shanghai_today())
+
+
+@app.get("/api/dingtalk-auto-import/unassigned")
+def get_unassigned_auto_imports(
+    approval_no: str = Query(default="", max_length=100),
+    user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
+) -> Dict[str, Any]:
+    with connect() as conn:
+        return {"requests": rows_to_dicts(list_unassigned_imports(conn, approval_no))}
+
+
 @app.put("/api/batches/{batch_id}/dingtalk-auto-import/target")
 def set_daily_import_target(
     batch_id: int, user: Dict[str, Any] = Depends(require_roles(*FINANCE_FIELD_ROLES)),
 ) -> Dict[str, Any]:
+    from .scheduled_dingtalk_import import run_daily_import
+
     today = shanghai_today()
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -2124,6 +2141,10 @@ def set_daily_import_target(
         if batch["status"] != "draft" or not start <= today <= end:
             raise HTTPException(status_code=400, detail="请选择日期涵盖今天的草稿批次")
         designate_daily_import_batch(conn, batch_id, user["id"])
+        save_import_catch_up(conn, {"batch_id": batch_id, "requested_at": now_iso(), "status": "waiting"})
+    # The target and retry receipt must be durable before reading the source database.
+    run_daily_import(datetime.now(SHANGHAI_TZ), catch_up_batch_id=batch_id)
+    with connect() as conn:
         return daily_import_summary(conn, batch_id, today)
 
 
@@ -7352,6 +7373,7 @@ def _sync_external_expense_metadata_blocking(
             )
             if len(request_workflows) == 1:
                 workflow = request_workflows[0]
+                cashier_approved = cashier_approval_passed(workflow)
                 request_amount = round(float(row["amount"] or 0), 2)
                 paid_row = conn.execute(
                     "SELECT COALESCE(SUM(amount), 0) AS total FROM payment_records WHERE request_id = ?",
@@ -7361,7 +7383,7 @@ def _sync_external_expense_metadata_blocking(
                 pending_amount = max(0.0, round(request_amount - paid_amount, 2))
                 manual_payment = bool(row["requires_manual_payment"])
                 remaining_evidence = None
-                if paid_amount > 0 and pending_amount > 0 and not manual_payment and auto_payment_mode == "apply":
+                if cashier_approved and paid_amount > 0 and pending_amount > 0 and not manual_payment and auto_payment_mode == "apply":
                     matched_events = matching_payment_events(external_source, approval_no, [], [workflow])
                     remaining_evidence = confirmed_remaining_payment(matched_events, approval_no=approval_no,
                         remaining=pending_amount, currency=row["currency"])
@@ -7439,6 +7461,10 @@ def _sync_external_expense_metadata_blocking(
                             classification = "ignored"
                             classification_reason = "同一请款已有更早的付款候选"
                             skipped += 1
+                        elif auto_payment_mode == "apply" and not cashier_approved:
+                            classification = "review_required"
+                            classification_reason = "钉钉出纳节点尚未通过"
+                            review_required += 1
                         elif paid_amount == 0 and auto_payment_mode == "apply":
                             # Full settlement is decided from the entire, identity-checked workflow below.
                             classification = "review_required"

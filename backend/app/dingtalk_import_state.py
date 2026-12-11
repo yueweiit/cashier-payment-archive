@@ -7,7 +7,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from .db import erp_ownership_predicate, now_iso, write_audit
-from .dingtalk_payment_review import confirmed_workflow_payment
+from .dingtalk_payment_review import cashier_approval_passed, confirmed_workflow_payment
 from .external_expenses import (
     ALLOWED_APPROVAL_STATUSES, ALLOWED_SOURCE_TYPES, PROCESS_SOURCE_CODES, SOURCE_TABLES,
     approval_result_is_disallowed, dingtalk_auto_payment_mode, resolve_effective_dingtalk_approval,
@@ -16,6 +16,8 @@ from .external_expenses import (
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 TARGET_SETTING = "dingtalk_daily_import_batch_id"
+CATCH_UP_SETTING = "dingtalk_daily_import_catch_up"
+WAITING_FOR_BATCH = "等待指定本周草稿，已读取可用的钉钉请款"
 PAID_REVIEW_PREFIX = "钉钉流程已有全额付款证据，请财务核对补录。"
 INACTIVE_WORKFLOW = "钉钉审批已拒绝、撤回、终止或删除，不可导入"
 
@@ -78,6 +80,34 @@ def daily_import_period(conn: sqlite3.Connection, batch: sqlite3.Row, day: date)
         (batch["parent_batch_id"], batch["start_date"]),
     ).fetchone()
     return import_period(batch["start_date"], batch["end_date"], parent["end_date"] if parent else None, day)
+
+
+def unassigned_import_period(conn: sqlite3.Connection, day: date) -> tuple[date, date]:
+    drafts = conn.execute(
+        """SELECT * FROM request_batches WHERE status='draft' AND start_date <= ? AND end_date >= ?
+           AND date(start_date, '+0 days')=start_date AND date(end_date, '+0 days')=end_date""",
+        (day.isoformat(), day.isoformat()),
+    ).fetchall()
+    if drafts:
+        return min(daily_import_period(conn, batch, day)[0] for batch in drafts), day
+    end = conn.execute(
+        "SELECT MAX(end_date) FROM request_batches WHERE end_date < ? AND date(end_date, '+0 days')=end_date",
+        (day.isoformat(),),
+    ).fetchone()[0]
+    return (date.fromisoformat(end) + timedelta(days=1) if end else day - timedelta(days=6)), day
+
+
+def import_catch_up(conn: sqlite3.Connection) -> dict | None:
+    row = conn.execute("SELECT value FROM app_settings WHERE key=?", (CATCH_UP_SETTING,)).fetchone()
+    return json.loads(row["value"]) if row else None
+
+
+def save_import_catch_up(conn: sqlite3.Connection, catch_up: dict) -> None:
+    conn.execute(
+        """INSERT INTO app_settings(key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+        (CATCH_UP_SETTING, json.dumps(catch_up, ensure_ascii=False), now_iso()),
+    )
 
 
 def application_date_sql(table: str) -> str:
@@ -183,6 +213,8 @@ def erp_owns_import(conn, original: dict, checked: dict) -> bool:
 
 
 def import_payment_evidence(conn, row: dict, workflow: dict, *, apply_payments: bool):
+    if not cashier_approval_passed(workflow):
+        return None, None
     events = workflow["events"]
     data = row["request_data"]
     paid = confirmed_workflow_payment(events, approval_no=row["approval_no"], amount=data.get("amount"),
@@ -330,6 +362,26 @@ def imported_source_map(conn: sqlite3.Connection, rows: list) -> dict[tuple[str,
     return duplicates
 
 
+def clear_unassigned_imports(conn: sqlite3.Connection, start: date, end: date, sources: list[str]) -> None:
+    conn.execute(
+        f"""DELETE FROM dingtalk_unassigned_requests
+            WHERE application_date BETWEEN ? AND ? AND source_type IN ({','.join('?' for _ in sources)})""",
+        (start.isoformat(), end.isoformat(), *sources),
+    )
+
+
+def list_unassigned_imports(conn: sqlite3.Connection, approval_no: str = "") -> list[sqlite3.Row]:
+    rows = conn.execute(
+        """SELECT u.* FROM dingtalk_unassigned_requests u
+           WHERE INSTR(u.approval_no, ?) > 0 AND NOT EXISTS (
+               SELECT 1 FROM payment_requests p WHERE TRIM(p.dingding_id)=u.approval_no
+           ) ORDER BY u.application_date DESC, u.approval_no, u.source_type, u.source_id""",
+        (approval_no.strip(),),
+    ).fetchall()
+    imported = imported_source_map(conn, rows)
+    return [row for row in rows if (row["source_type"], row["source_id"]) not in imported]
+
+
 def current_import_issues(conn: sqlite3.Connection, start: date, end: date) -> list[sqlite3.Row]:
     rows = conn.execute(
         f"""
@@ -352,8 +404,10 @@ def current_import_issues(conn: sqlite3.Connection, start: date, end: date) -> l
     return [row for row in rows if (row["source_type"], row["source_id"]) not in imported]
 
 
-def daily_import_summary(conn: sqlite3.Connection, batch_id: int, day: date) -> dict:
+def daily_import_summary(conn: sqlite3.Connection, batch_id: int | None, day: date) -> dict:
     target = daily_import_batch(conn, day)
+    designated = conn.execute("SELECT value FROM app_settings WHERE key=?", (TARGET_SETTING,)).fetchone()
+    catch_up = import_catch_up(conn)
     latest_run = None
     latest_import_day = None
     period_start = period_end = None
@@ -383,9 +437,18 @@ def daily_import_summary(conn: sqlite3.Connection, batch_id: int, day: date) -> 
             # Project the still-actionable items from this run; its original count stays in the audit table.
             latest_run = {**dict(latest), "imported_count": import_days.get(latest["run_day"], 0),
                           "issue_count": sum(row["last_seen_day"] == latest["run_day"] for row in issues)}
+    if target is None:
+        latest = conn.execute(
+            "SELECT * FROM dingtalk_import_runs WHERE batch_id IS NULL AND run_day <= ? ORDER BY run_day DESC LIMIT 1",
+            (day.isoformat(),),
+        ).fetchone()
+        latest_run = dict(latest) if latest else None
     return {
         "target_batch_id": target["id"] if target else None,
         "target_batch_name": target["name"] if target else None,
+        "designated_batch_id": int(designated["value"]) if designated and designated["value"].isdigit() else None,
+        "unassigned_count": len(list_unassigned_imports(conn)),
+        "catch_up": catch_up if target and catch_up and catch_up["batch_id"] == batch_id == target["id"] else None,
         "latest_run": latest_run,
         "latest_import_day": latest_import_day,
         "period_start": period_start,

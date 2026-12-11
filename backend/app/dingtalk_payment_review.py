@@ -33,6 +33,12 @@ _PROOF_NOTE = re.compile(
     r"(?:付款|支付|转账|银行|汇款)?(?:截图|水单|凭证|回单|附件|图)(?:如[上下图]|见附件|已上传)?"
 )
 _PAYMENT_STAGE = re.compile(r"出纳(?:付款|支付)|付款\s*(?:\+|及上传|节点|后评论)|^(?:付款|支付)$|cajero\s+paga|pago\s*\+\s*comprobante", re.I)
+_CASHIER_APPROVAL_STAGE = re.compile(
+    r"(?:(?:CN|中国)?出纳(?:审批|审核|确认|执行|支付|付款(?:及上传(?:明细|凭证))?)?"
+    r"(?:cajer[oa](?:pagaycargadetalles)?)?|cajer[oa]|"
+    r"付款\+凭证(?:pago\+comprobante)?|pago\+comprobante)(?:\(抄送或签审批人\))?",
+    re.I,
+)
 _VOUCHER = re.compile(r"(?:付款|支付|转账|汇款|银行|电子)(?:电子)?(?:水单|回单|凭证|回执)|银行转账记录")
 _EXPENSE_IMAGE = re.compile(r"发票|合同|(?:费用|报销)(?:明细|截图)")
 _SUPERSEDED_RECEIPT = re.compile(r"(?:上面|之前|前面|先前|前一)(?:那?[张个份]|的)?(?:付款|银行)?(?:回单|水单|凭证)(?:是|属于|发错|贴错|传错)[^,。;!\n]*")
@@ -304,6 +310,36 @@ def _confirmation(candidates, pending_at, *, reason=None):
                     key, note.comment)
         choices.append((priority, ConfirmedWorkflowPayment(note.event, _REASONS[reason or kind], iso_day)))
     return min(choices, key=lambda choice: choice[0])[1] if choices else None
+
+
+def _is_cashier_stage(name) -> bool:
+    text = unicodedata.normalize("NFKC", str(name or ""))
+    return _CASHIER_APPROVAL_STAGE.fullmatch(re.sub(r"\s+", "", text)) is not None
+
+
+def cashier_approval_passed(workflow: dict) -> bool:
+    instance = workflow.get("process_instance_id")
+    if not instance:
+        return False
+    completed = {}
+    for task in workflow.get("task_results") or []:
+        assignees = task.get("assignee_ids") or []
+        if (len(assignees) == 1 and task.get("activity_id") and task.get("status") in {"COMPLETED", "FINISHED"}
+                and task.get("result") == "AGREE"):
+            completed.setdefault(task["activity_id"], set()).add(assignees[0])
+    approved_activities = {
+        event["activity_id"] for event in (workflow.get("events") or [])
+        if event.get("process_instance_id") == instance
+        and event.get("event_type") == "EXECUTE_TASK_NORMAL"
+        and event.get("result") == "AGREE"
+        and event.get("operator_id") in completed.get(event.get("activity_id"), set())
+        and _is_cashier_stage(event.get("stage_name"))
+    }
+    # A returned or restarted cashier task can coexist with an older approval in the timeline.
+    return bool(approved_activities) and not any(
+        task.get("activity_id") in approved_activities or _is_cashier_stage(task.get("node_name"))
+        for task in (workflow.get("current_tasks") or [])
+    )
 
 
 def confirmed_workflow_payment(events, *, approval_no, amount, currency, paid_amount=0) -> ConfirmedWorkflowPayment | None:

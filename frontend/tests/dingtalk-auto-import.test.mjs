@@ -91,6 +91,28 @@ test("the open issue list uses the batch shown on the workbench", async (context
   assert.equal(url.searchParams.get("batch_id"), "7");
 });
 
+test("unassigned approvals and explicit designation remain visible for an inferred draft", async (context) => {
+  const batch = { id: 7, name: "本期", status: "draft", start_date: "2020-01-01", end_date: "2100-01-01" };
+  const summary = { target_batch_id: 7, designated_batch_id: null, unassigned_count: 3, open_issue_count: 0 };
+  for (const language of ["zh", "es"]) {
+    const html = renderInLanguage(language, helpers.DingtalkAutoImportPanel, {
+      batch, data: { summary }, filter: "all", pendingCount: 0,
+    });
+    assert.match(html, language === "zh" ? /待归批 3/ : /Sin lote 3/);
+    assert.match(html, language === "zh" ? /设本批次为目标/ : /Usar este lote como destino/);
+  }
+  const urls = [];
+  context.mock.method(globalThis, "fetch", async (input) => {
+    urls.push(new URL(input, "http://localhost"));
+    return new Response(JSON.stringify({ requests: [] }));
+  });
+  await api.dingtalkImportSummary(null);
+  await api.dingtalkUnassignedRequests("202612071416000355458");
+  assert.equal(urls[0].pathname, "/api/dingtalk-auto-import");
+  assert.equal(urls[1].pathname, "/api/dingtalk-auto-import/unassigned");
+  assert.equal(urls[1].searchParams.get("approval_no"), "202612071416000355458");
+});
+
 test("latest automatic additions exclude carryovers, manual additions and other dates", () => {
   assert.equal(typeof helpers.matchesDingtalkImportFilter, "function");
   const day = "2026-11-30";

@@ -109,6 +109,13 @@ button:disabled {
 .auto-import-panel .text-button:hover:not(:disabled) { background: #edf6f4; }
 .auto-import-filters button { min-height: 32px; padding: 4px 8px; }
 .auto-import-panel > [role="alert"] { flex-basis: 100%; }
+.auto-import-search {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.auto-import-search input { flex: 1 1 12rem; min-width: 0; }
 .auto-import-filters [aria-pressed="true"] {
   color: #175e56;
   border-color: #21766f;

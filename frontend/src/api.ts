@@ -399,6 +399,13 @@ export type ExternalExpenseSourceType = "operation" | "purchase" | "monthly" | "
 export type DingtalkAutoImportSummary = {
   target_batch_id: number | null;
   target_batch_name?: string | null;
+  designated_batch_id: number | null;
+  unassigned_count: number;
+  catch_up: {
+    status: "waiting" | "succeeded" | "failed";
+    imported_count?: number;
+    message?: string | null;
+  } | null;
   period_start: string | null;
   period_end: string | null;
   latest_run: {
@@ -420,6 +427,12 @@ export type DingtalkAutoImportIssue = {
   reason: string;
   first_seen_day: string;
   last_seen_day: string;
+};
+export type DingtalkUnassignedRequest = {
+  source_type: ExternalExpenseSourceType;
+  source_id: string;
+  approval_no: string;
+  application_date: string;
 };
 export type ExternalExpenseResultFilter = "matched" | "importable" | "duplicates" | "warnings" | "invalid";
 
@@ -1058,8 +1071,12 @@ export const api = {
     const query = new URLSearchParams(params);
     return request<{ requests: PaymentRequest[]; totals: { count: number; amount: number; paid_amount: number; pending_amount: number } }>(`/api/batches/${batchId}/requests?${query}`);
   },
-  dingtalkImportSummary: (batchId: number, signal?: AbortSignal) =>
-    request<DingtalkAutoImportSummary>(`/api/batches/${batchId}/dingtalk-auto-import`, { signal }),
+  dingtalkImportSummary: (batchId: number | null, signal?: AbortSignal) =>
+    request<DingtalkAutoImportSummary>(batchId === null ? "/api/dingtalk-auto-import" : `/api/batches/${batchId}/dingtalk-auto-import`, { signal }),
+  dingtalkUnassignedRequests: (approvalNo: string, signal?: AbortSignal) =>
+    request<{ requests: DingtalkUnassignedRequest[] }>(
+      `/api/dingtalk-auto-import/unassigned?${new URLSearchParams({ approval_no: approvalNo })}`, { signal },
+    ),
   setDingtalkImportTarget: (batchId: number) =>
     request<DingtalkAutoImportSummary>(`/api/batches/${batchId}/dingtalk-auto-import/target`, { method: "PUT" }),
   dingtalkImportIssues: (batchId: number, signal?: AbortSignal) =>
